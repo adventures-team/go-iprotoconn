@@ -29,6 +29,7 @@ func (dcfg) GetRetryBackoffBase() time.Duration  { return 10 * time.Millisecond 
 func (dcfg) GetRetryBackoffMultiplier() float64  { return 5 }
 func (dcfg) GetRetryBackoffCap() time.Duration   { return 500 * time.Millisecond }
 func (dcfg) GetMaxBulkSize() int                 { return 100 }
+func (dcfg) GetNeverSentReplay() bool            { return true }
 
 func TestParseRetryFlags(t *testing.T) {
 	flags, unknown := ParseRetryFlags([]string{flagNameEarly, flagNameSafe, "bogus", flagNameEarly})

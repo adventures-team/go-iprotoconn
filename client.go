@@ -183,12 +183,12 @@ func (c *Client) Handle(h Handler) error {
 func (c *Client) Call(ctx context.Context, req Request, resp Response, opts ...CallOption) error {
 	co := c.resolveOptions(req, opts)
 	if err := c.checkDisjoint(req.Cmd()); err != nil {
-		return err
+		return fmt.Errorf("%w: %w", ErrNotExecuted, err)
 	}
 
 	payload, err := req.MarshalIProto(nil)
 	if err != nil {
-		return fmt.Errorf("iproto: marshal request 0x%X: %w", req.Cmd(), err)
+		return fmt.Errorf("%w: marshal request 0x%X: %w", ErrNotExecuted, req.Cmd(), err)
 	}
 
 	respPayload, callErr := c.eng.Do(ctx, req.Cmd(), payload, co.d)
@@ -219,12 +219,12 @@ func (c *Client) Call(ctx context.Context, req Request, resp Response, opts ...C
 func (c *Client) Notify(ctx context.Context, req Request, opts ...CallOption) error {
 	co := c.resolveOptions(req, opts)
 	if err := c.checkDisjoint(req.Cmd()); err != nil {
-		return err
+		return fmt.Errorf("%w: %w", ErrNotExecuted, err)
 	}
 
 	payload, err := req.MarshalIProto(nil)
 	if err != nil {
-		return fmt.Errorf("iproto: marshal request 0x%X: %w", req.Cmd(), err)
+		return fmt.Errorf("%w: marshal request 0x%X: %w", ErrNotExecuted, req.Cmd(), err)
 	}
 
 	return c.eng.Notify(ctx, req.Cmd(), payload, co.d)
@@ -289,6 +289,24 @@ func (c *Client) CallBatch(ctx context.Context, batch []BatchCall, opts ...CallO
 	}
 
 	return ctx.Err()
+}
+
+// ClusterState returns an instantaneous, side-effect-free snapshot of
+// every server in the live topology: one [ServerState] row per server,
+// in selection order, with the shard's circuit-breaker state repeated
+// on each row. It never triggers a dial; rows are individually
+// consistent but not synchronized with each other. Intended for
+// health endpoints and diagnostics — the metrics registry remains the
+// monitoring surface.
+func (c *Client) ClusterState() []ServerState {
+	snap := c.cl.Snapshot()
+
+	out := make([]ServerState, len(snap))
+	for i, row := range snap {
+		out[i] = ServerState{ServerSnapshot: row, Breaker: c.eng.ShardBreakerState(row.Shard)}
+	}
+
+	return out
 }
 
 // Close gracefully drains: topology watcher stopped, every server

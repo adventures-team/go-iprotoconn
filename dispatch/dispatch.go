@@ -32,6 +32,12 @@ var (
 	// multi-shard cluster: fails before selection, no
 	// attempt sent, budget and breaker untouched.
 	ErrNoShard = errors.New("iproto: no valid shard number")
+	// ErrNotExecuted marks (wraps) errors whose call provably had no
+	// attempt reach the wire: pre-dispatch failures,
+	// breaker fast-fail at entry, calls all of whose attempts failed
+	// before being written, and every notification send failure. When
+	// uncertain, the engine does NOT mark the error.
+	ErrNotExecuted = errors.New("iproto: request was not executed")
 )
 
 // RetryFlags is the retry strategy bitmask.
@@ -108,6 +114,7 @@ type Config interface {
 	GetRetryBackoffMultiplier() float64
 	GetRetryBackoffCap() time.Duration
 	GetMaxBulkSize() int
+	GetNeverSentReplay() bool // one free replay of never-sent requests
 }
 
 // hedgeDisableThreshold is the retry-budget utilization at which

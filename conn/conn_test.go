@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -51,7 +52,7 @@ func quietLogger() *slog.Logger {
 }
 
 // pair builds two connected Conns; the second gets the inbound handler.
-func pair(t *testing.T, ccfg, scfg Config, inb Inbound) (cli, srv *Conn) {
+func pair(t testing.TB, ccfg, scfg Config, inb Inbound) (cli, srv *Conn) {
 	t.Helper()
 	cn, sn := net.Pipe()
 	client := New(cn, Options{Config: ccfg, Logger: quietLogger(), Role: RoleDialer})
@@ -224,8 +225,13 @@ func TestQueueFull(t *testing.T) {
 			break
 		}
 	}
-	if !errors.Is(last, ErrQueueFull) {
-		t.Fatalf("want ErrQueueFull, got %v", last)
+	// Two timers race at the same duration: the enqueue timeout
+	// (ErrQueueFull) and the blocked writer's own write deadline, which
+	// closes the connection first when it wins — then the pending
+	// notification is a provably-unsent loss (ErrNeverSent). Both are
+	// correct "nothing was sent" outcomes.
+	if !errors.Is(last, ErrQueueFull) && !errors.Is(last, ErrNeverSent) {
+		t.Fatalf("want ErrQueueFull or ErrNeverSent, got %v", last)
 	}
 }
 
@@ -508,4 +514,183 @@ func TestTombstoneGraceFollowsDeadline(t *testing.T) {
 		t.Fatalf("tombstone lifetime %v, want about the request's 40ms budget", left)
 	}
 	close(release)
+}
+
+// tombState returns (pending entries, live tombstones) for assertions.
+func tombState(c *Conn) (pending, tombs int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.pending), c.tombs
+}
+
+// TestTombstoneReleasedOnLateResponse pins the release-on-hit
+// rule: a late response frees its tombstone immediately instead of
+// waiting for the grace sweep.
+func TestTombstoneReleasedOnLateResponse(t *testing.T) {
+	release := make(chan struct{})
+	client, _ := pair(t, defaultTestCfg(), defaultTestCfg(), inboundFunc(
+		func(_ context.Context, p wire.Packet, _ PeerOps, respond func([]byte) error) {
+			<-release
+			_ = respond(append([]byte(nil), p.Payload...))
+		}))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	if _, err := client.Invoke(ctx, 7, []byte("x")); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err = %v", err)
+	}
+
+	if p, tb := tombState(client); p != 1 || tb != 1 {
+		t.Fatalf("before response: pending=%d tombs=%d, want 1/1", p, tb)
+	}
+
+	close(release) // the late response must release the tombstone
+
+	deadline := time.Now().Add(time.Second)
+	for {
+		p, tb := tombState(client)
+		if p == 0 && tb == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("tombstone not released: pending=%d tombs=%d", p, tb)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	if client.IsClosed() {
+		t.Fatal("late response closed the connection")
+	}
+}
+
+// TestTombstoneCapRecyclesConnection pins the count cap: more
+// live tombstones than the max-in-flight limit forcibly recycles the
+// connection, bounding memory against a peer that never answers.
+func TestTombstoneCapRecyclesConnection(t *testing.T) {
+	cfg := defaultTestCfg()
+	cfg.maxInFlight = 4
+
+	client, _ := pair(t, cfg, defaultTestCfg(), inboundFunc(
+		func(ctx context.Context, _ wire.Packet, _ PeerOps, _ func([]byte) error) {
+			<-ctx.Done() // black hole: accept and never answer
+		}))
+
+	for i := 0; i < 5; i++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Millisecond)
+		_, err := client.Invoke(ctx, 7, []byte("x"))
+		cancel()
+
+		if err == nil {
+			t.Fatalf("call %d unexpectedly succeeded", i)
+		}
+	}
+
+	if !client.IsClosed() {
+		t.Fatal("connection must be recycled after exceeding the tombstone cap")
+	}
+
+	if err := client.Err(); !errors.Is(err, errTombstoneOverflow) {
+		t.Fatalf("close error = %v, want errTombstoneOverflow", err)
+	}
+}
+
+// TestNeverSentOnClosedConn pins the provable cases at the conn
+// API surface: submissions against an already-closed connection never
+// entered the queue.
+func TestNeverSentOnClosedConn(t *testing.T) {
+	client, _ := pair(t, defaultTestCfg(), defaultTestCfg(), inboundFunc(echo))
+
+	client.Drop(nil)
+	<-client.Closed()
+
+	if _, err := client.Invoke(context.Background(), 7, []byte("x")); !errors.Is(err, ErrNeverSent) {
+		t.Fatalf("Invoke on closed conn: %v, want ErrNeverSent", err)
+	}
+
+	if err := client.Notify(context.Background(), 9, []byte("x")); !errors.Is(err, ErrNeverSent) {
+		t.Fatalf("Notify on closed conn: %v, want ErrNeverSent", err)
+	}
+}
+
+// blockedReadConn hides peer EOF from the reader goroutine so that
+// only the writer observes a peer close — removing the reader/writer
+// teardown race from never-sent classification tests. Close unblocks
+// the pending Read.
+type blockedReadConn struct {
+	net.Conn
+	done chan struct{}
+	once sync.Once
+}
+
+func (b *blockedReadConn) Read([]byte) (int, error) {
+	<-b.done
+	return 0, io.EOF
+}
+
+func (b *blockedReadConn) Close() error {
+	b.once.Do(func() { close(b.done) })
+	return b.Conn.Close()
+}
+
+// Read deadlines are absorbed too: net.Pipe deadline setters fail once
+// the peer is closed, which would leak the close to the reader through
+// the framing layer's SetReadDeadline calls.
+func (*blockedReadConn) SetReadDeadline(time.Time) error { return nil }
+
+// TestNeverSentClassificationOnTeardown pins the writer-side // classification: requests whose bytes the socket provably never took
+// reject with ErrNeverSent when the connection dies.
+func TestNeverSentClassificationOnTeardown(t *testing.T) {
+	// A pipe with no reader: the first write blocks, everything queues.
+	// The reader is blindfolded so the writer alone detects the close.
+	pipeEnd, sn := net.Pipe()
+	cn := &blockedReadConn{Conn: pipeEnd, done: make(chan struct{})}
+	client := New(cn, Options{Config: defaultTestCfg(), Logger: quietLogger(), Role: RoleDialer})
+	t.Cleanup(func() { client.Drop(nil); _ = sn.Close() })
+
+	errs := make(chan error, 3)
+	for i := 0; i < 3; i++ {
+		go func() {
+			_, err := client.Invoke(context.Background(), 7, []byte("blocked"))
+			errs <- err
+		}()
+	}
+
+	time.Sleep(50 * time.Millisecond) // let the writer block on the unread pipe
+
+	// Close the peer end: the writer's own write fails with zero bytes
+	// accepted and classifies the whole batch (plus the still-queued
+	// packets) as never-sent before tearing the connection down. (An
+	// external Drop racing a blocked writer would legitimately classify
+	// picked packets as sent — uncertain ⇒ sent.)
+	_ = sn.Close()
+
+	for i := 0; i < 3; i++ {
+		err := <-errs
+		if !errors.Is(err, ErrNeverSent) {
+			t.Fatalf("waiter %d: %v, want ErrNeverSent (pipe accepted zero bytes)", i, err)
+		}
+
+		if !errors.Is(err, ErrConnClosed) {
+			t.Fatalf("waiter %d: %v must still match ErrConnClosed", i, err)
+		}
+	}
+}
+
+// BenchmarkInvoke measures the conn-layer round-trip allocations: the
+// A7 audit's lowest layer (register, enqueue, writev, correlate).
+func BenchmarkInvoke(b *testing.B) {
+	client, _ := pair(b, defaultTestCfg(), defaultTestCfg(), inboundFunc(echo))
+	ctx := context.Background()
+	payload := []byte("benchmark")
+
+	b.ReportAllocs()
+
+	for b.Loop() {
+		resp, err := client.Invoke(ctx, 7, payload)
+		if err != nil {
+			b.Fatal(err)
+		}
+
+		client.pool.Put(resp)
+	}
 }

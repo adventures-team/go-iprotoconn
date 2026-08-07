@@ -2,10 +2,13 @@ package dispatch
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -27,6 +30,7 @@ type engCfg struct {
 	flags       []string
 	ratio       float64
 	scope       string
+	noReplay    bool
 }
 
 func (c engCfg) GetMaxTries() int {
@@ -83,6 +87,10 @@ func (c engCfg) GetRetryBudgetScope() string {
 		return c.scope
 	}
 	return "shard"
+}
+
+func (c engCfg) GetNeverSentReplay() bool {
+	return !c.noReplay
 }
 
 func (engCfg) GetRetryBackoffBase() time.Duration { return time.Millisecond }
@@ -168,7 +176,7 @@ type responder struct {
 	notifies atomic.Int32
 }
 
-func startResponder(t *testing.T, fn func(cmd uint32, payload []byte) ([]byte, bool)) *responder {
+func startResponder(t testing.TB, fn func(cmd uint32, payload []byte) ([]byte, bool)) *responder {
 	t.Helper()
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -185,7 +193,7 @@ func startResponder(t *testing.T, fn func(cmd uint32, payload []byte) ([]byte, b
 
 func (r *responder) addr() string { return r.ln.Addr().String() }
 
-func (r *responder) acceptLoop(t *testing.T) {
+func (r *responder) acceptLoop(t testing.TB) {
 	for {
 		nc, err := r.ln.Accept()
 		if err != nil {
@@ -215,7 +223,7 @@ func echoFn(_ uint32, p []byte) ([]byte, bool) { return p, true }
 func silentFn(uint32, []byte) ([]byte, bool)   { return nil, false }
 
 // deadAddr returns a loopback address that refuses connections.
-func deadAddr(t *testing.T) string {
+func deadAddr(t testing.TB) string {
 	t.Helper()
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -231,7 +239,7 @@ func deadAddr(t *testing.T) string {
 
 // newTestEngine builds an engine over a cluster; each shards element is
 // one shard's priority groups of master addresses.
-func newTestEngine(t *testing.T, ecfg Config, bcfg breaker.Config, shards ...[][]string) *Engine {
+func newTestEngine(t testing.TB, ecfg Config, bcfg breaker.Config, shards ...[][]string) *Engine {
 	t.Helper()
 
 	cl := cluster.New(cluster.Deps{ConnConfig: cnCfg{}, Config: clusCfg{}, Logger: quiet()})
@@ -555,5 +563,358 @@ func TestCanTryDenialReasons(t *testing.T) {
 
 	if ok, deny := e.canTry(ctx, o, 1, false, brk, bud); ok || !errors.Is(deny, ErrBreakerOpen) {
 		t.Fatalf("breaker open: (%v, %v), want (false, ErrBreakerOpen)", ok, deny)
+	}
+}
+
+// TestNotExecutedGuarantee pins the execution-guarantee marking:
+// provably-unsent failures carry ErrNotExecuted, sent-class failures do
+// not.
+func TestNotExecutedGuarantee(t *testing.T) {
+	ctx := context.Background()
+
+	// Connect failures only: every attempt provably stayed off the wire.
+	dead := newTestEngine(t, engCfg{maxTries: 2, timeout: 200 * time.Millisecond}, brkCfg{},
+		[][]string{{deadAddr(t)}, {deadAddr(t)}})
+
+	_, err := dead.Do(ctx, 7, []byte("x"), Options{})
+	if !errors.Is(err, ErrNotExecuted) {
+		t.Fatalf("connect-only failure: %v, want ErrNotExecuted in chain", err)
+	}
+
+	// Shard validation fails before anything is attempted.
+	if _, err := dead.Do(ctx, 7, nil, Options{Shard: 9}); !errors.Is(err, ErrNotExecuted) || !errors.Is(err, ErrNoShard) {
+		t.Fatalf("shard validation: %v, want ErrNotExecuted+ErrNoShard", err)
+	}
+
+	// Notification failures are always not-executed.
+	if err := dead.Notify(ctx, 9, []byte("x"), Options{}); !errors.Is(err, ErrNotExecuted) {
+		t.Fatalf("notify failure: %v, want ErrNotExecuted", err)
+	}
+
+	// A request that reached a silent server is maybe-executed.
+	rsp := startResponder(t, silentFn)
+	sent := newTestEngine(t, engCfg{timeout: 80 * time.Millisecond}, brkCfg{}, [][]string{{rsp.addr()}})
+
+	_, err = sent.Do(ctx, 7, []byte("x"), Options{})
+	if err == nil || errors.Is(err, ErrNotExecuted) {
+		t.Fatalf("silent-server timeout: %v, must NOT be marked not-executed", err)
+	}
+
+	// Breaker fast-fail at entry: not executed (and still matches
+	// ErrBreakerOpen).
+	brk := newTestEngine(t, engCfg{maxTries: 2, timeout: 200 * time.Millisecond},
+		brkCfg{threshold: 0.5, window: 4, open: 10 * time.Second}, [][]string{{deadAddr(t)}})
+
+	for i := 0; i < 10; i++ {
+		if _, err = brk.Do(ctx, 7, []byte("x"), Options{}); errors.Is(err, ErrBreakerOpen) {
+			break
+		}
+	}
+
+	if !errors.Is(err, ErrBreakerOpen) || !errors.Is(err, ErrNotExecuted) {
+		t.Fatalf("breaker path: %v, want ErrBreakerOpen+ErrNotExecuted", err)
+	}
+}
+
+// pipeDialer scripts connections for never-sent replay tests: dial i
+// runs script[i] (capped at the last entry), returning the client end
+// of a net.Pipe. A "dead" script entry closes the server end at dial
+// time — the first write provably fails with zero bytes accepted; a
+// "serve" entry attaches an echoing iproto responder to the server end.
+type pipeDialer struct {
+	t      *testing.T
+	rsp    *responder // reused HandlePacket implementation for serving
+	script []string   // "dead" | "serve"
+	dials  atomic.Int32
+}
+
+// blindReadConn hides peer EOF from the reader goroutine so that only
+// the writer observes a dead pipe: the never-sent classification is
+// then deterministic instead of racing reader-close against
+// writer-close (an external close legitimately classifies picked
+// packets as sent — uncertain ⇒ sent).
+type blindReadConn struct {
+	net.Conn
+	done chan struct{}
+	once sync.Once
+}
+
+func (b *blindReadConn) Read([]byte) (int, error) {
+	<-b.done
+	return 0, io.EOF
+}
+
+func (b *blindReadConn) Close() error {
+	b.once.Do(func() { close(b.done) })
+	return b.Conn.Close()
+}
+
+// Read deadlines are absorbed too: net.Pipe deadline setters fail once
+// the peer is closed, which would leak the close to the reader through
+// the framing layer's SetReadDeadline calls.
+func (*blindReadConn) SetReadDeadline(time.Time) error { return nil }
+
+func (d *pipeDialer) DialContext(context.Context, string, string) (net.Conn, error) {
+	i := int(d.dials.Add(1)) - 1
+	if i >= len(d.script) {
+		i = len(d.script) - 1
+	}
+
+	cl, srv := net.Pipe()
+
+	switch d.script[i] {
+	case "dead":
+		_ = srv.Close()
+		return &blindReadConn{Conn: cl, done: make(chan struct{})}, nil
+	case "serve":
+		c := conn.New(srv, conn.Options{Config: cnCfg{}, Logger: quiet(), Role: conn.RoleAcceptor, Inbound: d.rsp})
+		d.t.Cleanup(func() { c.Drop(nil) })
+	}
+
+	return cl, nil
+}
+
+// pipeClusCfg silences the background redial (1 h interval): the
+// replay tests assert exact dial counts, which must stay engine-driven.
+type pipeClusCfg struct{ clusCfg }
+
+func (pipeClusCfg) GetRedialInterval() time.Duration    { return time.Hour }
+func (pipeClusCfg) GetMaxRedialInterval() time.Duration { return time.Hour }
+
+// pipeAddrSeq keeps every pipe engine on its own address: the server
+// registry deduplicates process-wide by address, so a shared name
+// would leak connections and dialers between tests.
+var pipeAddrSeq atomic.Int32
+
+// newPipeEngine builds a single-shard engine whose connections come
+// from the scripted dialer.
+func newPipeEngine(t *testing.T, ecfg Config, script ...string) (*Engine, *pipeDialer) {
+	t.Helper()
+
+	d := &pipeDialer{t: t, script: script}
+	d.rsp = &responder{fn: echoFn}
+
+	addr := fmt.Sprintf("scripted:%d", pipeAddrSeq.Add(1))
+	cl := cluster.New(cluster.Deps{Dialer: d, ConnConfig: cnCfg{}, Config: pipeClusCfg{}, Logger: quiet()})
+	cl.Apply(cluster.Topology{Shards: []cluster.ShardTopology{{Masters: [][]string{{addr}}}}})
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		cl.Close(ctx)
+	})
+
+	return NewEngine(cl, ecfg, brkCfg{}, EngineOptions{Logger: quiet()}), d
+}
+
+// TestNeverSentReplayRecoversSingleTryCall pins the headline: a
+// request lost to a connection recycle before reaching the wire is
+// replayed once for free — even a MaxTries=1 call succeeds, with no
+// server freeze and no breaker penalty.
+func TestNeverSentReplayRecoversSingleTryCall(t *testing.T) {
+	e, d := newPipeEngine(t, engCfg{maxTries: 1, timeout: 2 * time.Second}, "dead", "serve")
+
+	got, err := e.Do(context.Background(), 7, []byte("hello"), Options{})
+	if err != nil {
+		t.Fatalf("replay must recover the call: %v", err)
+	}
+
+	if string(got) != "hello" {
+		t.Fatalf("got %q", got)
+	}
+
+	if n := d.dials.Load(); n != 2 {
+		t.Fatalf("dials = %d, want 2 (original + replay)", n)
+	}
+
+	if n := d.rsp.hits.Load(); n != 1 {
+		t.Fatalf("server hits = %d, want 1", n)
+	}
+
+	// Penalty-free: the server must not be frozen by the recycle.
+	srv, err := e.cl.Pick(1, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if srv.Frozen(time.Hour) {
+		t.Fatal("never-sent loss must not freeze the server")
+	}
+}
+
+// TestNeverSentReplayDisabled pins the /never-sent-replay=false path:
+// the loss surfaces immediately, marked not-executed.
+func TestNeverSentReplayDisabled(t *testing.T) {
+	e, d := newPipeEngine(t, engCfg{maxTries: 1, timeout: 500 * time.Millisecond, noReplay: true}, "dead", "serve")
+
+	_, err := e.Do(context.Background(), 7, []byte("x"), Options{})
+	if err == nil {
+		t.Fatal("expected failure with replay disabled")
+	}
+
+	if !errors.Is(err, conn.ErrNeverSent) || !errors.Is(err, ErrNotExecuted) {
+		t.Fatalf("err = %v, want ErrNeverSent and ErrNotExecuted", err)
+	}
+
+	if n := d.dials.Load(); n != 1 {
+		t.Fatalf("dials = %d, want 1", n)
+	}
+}
+
+// TestNeverSentReplayHappensOnce pins the at-most-one-replay rule: a
+// second never-sent loss falls through to ordinary policy (none left
+// at MaxTries=1).
+func TestNeverSentReplayHappensOnce(t *testing.T) {
+	e, d := newPipeEngine(t, engCfg{maxTries: 1, timeout: 500 * time.Millisecond}, "dead")
+
+	_, err := e.Do(context.Background(), 7, []byte("x"), Options{})
+	if err == nil {
+		t.Fatal("expected failure against always-dead pipes")
+	}
+
+	if !errors.Is(err, conn.ErrNeverSent) || !errors.Is(err, ErrNotExecuted) {
+		t.Fatalf("err = %v, want ErrNeverSent and ErrNotExecuted", err)
+	}
+
+	if n := d.dials.Load(); n != 2 {
+		t.Fatalf("dials = %d, want 2 (original + single replay)", n)
+	}
+}
+
+// startDropResponder accepts connections, reads exactly one request,
+// and closes — an established-connection loss with the request
+// provably delivered (sent-class, /).
+func startDropResponder(t *testing.T) string {
+	t.Helper()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	go func() {
+		for {
+			nc, err := ln.Accept()
+			if err != nil {
+				return
+			}
+
+			go func(nc net.Conn) {
+				defer func() { _ = nc.Close() }()
+
+				hdr := make([]byte, 12)
+				if _, err := io.ReadFull(nc, hdr); err != nil {
+					return
+				}
+
+				length := int64(binary.LittleEndian.Uint32(hdr[4:8]))
+				_, _ = io.CopyN(io.Discard, nc, length)
+			}(nc)
+		}
+	}()
+
+	t.Cleanup(func() { _ = ln.Close() })
+
+	return ln.Addr().String()
+}
+
+// newTestEngineTop is newTestEngine with a fully explicit topology
+// (for tests that declare replicas).
+func newTestEngineTop(t *testing.T, ecfg Config, bcfg breaker.Config, top cluster.Topology) *Engine {
+	t.Helper()
+
+	cl := cluster.New(cluster.Deps{ConnConfig: cnCfg{}, Config: clusCfg{}, Logger: quiet()})
+	cl.Apply(top)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		cl.Close(ctx)
+	})
+
+	return NewEngine(cl, ecfg, bcfg, EngineOptions{Logger: quiet()})
+}
+
+// TestFreezePolicyPerTopology pins an established-connection
+// loss freezes the server only while the topology declares no
+// replicas; connect-class failures freeze in either regime.
+func TestFreezePolicyPerTopology(t *testing.T) {
+	ctx := context.Background()
+
+	// (a) Masters-only: established loss keeps freezing (parity).
+	dropA := startDropResponder(t)
+	mastersOnly := newTestEngineTop(t, engCfg{maxTries: 1, timeout: 300 * time.Millisecond}, brkCfg{},
+		cluster.Topology{Shards: []cluster.ShardTopology{{Masters: [][]string{{dropA}}}}})
+
+	srvA, err := mastersOnly.cl.Pick(1, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err = mastersOnly.Do(ctx, 7, []byte("x"), Options{}); err == nil {
+		t.Fatal("drop responder must fail the call")
+	}
+
+	if !srvA.Frozen(time.Hour) {
+		t.Fatal("masters-only: established loss must freeze (historic behaviour)")
+	}
+
+	// (b) Replicas declared: the same loss must NOT freeze.
+	dropB := startDropResponder(t)
+	withReplicas := newTestEngineTop(t, engCfg{maxTries: 1, timeout: 300 * time.Millisecond}, brkCfg{},
+		cluster.Topology{Shards: []cluster.ShardTopology{{
+			Masters:  [][]string{{dropB}},
+			Replicas: [][]string{{deadAddr(t)}},
+		}}})
+
+	srvB, err := withReplicas.cl.Pick(1, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err = withReplicas.Do(ctx, 7, []byte("x"), Options{}); err == nil {
+		t.Fatal("drop responder must fail the call")
+	}
+
+	if srvB.Frozen(time.Hour) {
+		t.Fatal("with replicas declared, an established loss must not freeze")
+	}
+
+	// (c) Connect-class failures freeze even with replicas declared.
+	connectFail := newTestEngineTop(t, engCfg{maxTries: 1, timeout: 300 * time.Millisecond}, brkCfg{},
+		cluster.Topology{Shards: []cluster.ShardTopology{{
+			Masters:  [][]string{{deadAddr(t)}},
+			Replicas: [][]string{{deadAddr(t)}},
+		}}})
+
+	srvC, err := connectFail.cl.Pick(1, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err = connectFail.Do(ctx, 7, []byte("x"), Options{}); err == nil {
+		t.Fatal("dead master must fail the call")
+	}
+
+	if !srvC.Frozen(time.Hour) {
+		t.Fatal("connect-class failures must freeze in every regime")
+	}
+}
+
+// BenchmarkEngineDo measures the dispatch-layer allocations on the
+// success path (race state, attempt goroutine, result channel).
+func BenchmarkEngineDo(b *testing.B) {
+	rsp := startResponder(b, echoFn)
+	e := newTestEngine(b, engCfg{timeout: 2 * time.Second}, brkCfg{}, [][]string{{rsp.addr()}})
+	ctx := context.Background()
+	payload := []byte("benchmark")
+
+	b.ReportAllocs()
+
+	for b.Loop() {
+		out, err := e.Do(ctx, 7, payload, Options{})
+		if err != nil {
+			b.Fatal(err)
+		}
+
+		e.pool.Put(out)
 	}
 }

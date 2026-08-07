@@ -17,10 +17,21 @@ func (c *Cluster) Apply(top Topology) {
 		newShards[i] = sh
 	}
 
+	replicas := false
+
+	for _, st := range top.Shards {
+		for _, g := range st.Replicas {
+			if len(g) > 0 {
+				replicas = true
+			}
+		}
+	}
+
 	c.mu.Lock()
 	oldShards := c.shards
 	c.shards = newShards
 	c.mu.Unlock()
+	c.hasReplicas.Store(replicas)
 
 	for _, sh := range oldShards {
 		releaseGroups(sh.masters)

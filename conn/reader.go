@@ -135,6 +135,10 @@ func (c *Conn) completePending(pkt wire.Packet) bool {
 	}
 
 	if cl.tomb {
+		// At most one response per request: the tombstone has
+		// served its purpose and is released immediately, not at sweep.
+		delete(c.pending, k)
+		c.tombs--
 		c.mu.Unlock()
 		c.met.specWaste.Inc()
 		c.log.Debug("late response discarded via tombstone",

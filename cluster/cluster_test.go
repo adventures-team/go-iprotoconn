@@ -181,3 +181,84 @@ func registryServer(addr string) (*Server, bool) {
 	s, ok := registry.m[addr]
 	return s, ok
 }
+
+func TestHasReplicas(t *testing.T) {
+	cl := New(Deps{ConnConfig: connCfgStub{}, Config: testClusterCfg{freeze: time.Minute}})
+
+	if cl.HasReplicas() {
+		t.Fatal("empty cluster must not report replicas")
+	}
+
+	cl.Apply(Topology{Shards: []ShardTopology{{Masters: [][]string{{"m1:1"}}}}})
+
+	if cl.HasReplicas() {
+		t.Fatal("masters-only topology must not report replicas")
+	}
+
+	cl.Apply(Topology{Shards: []ShardTopology{
+		{Masters: [][]string{{"m1:1"}}},
+		{Masters: [][]string{{"m2:1"}}, Replicas: [][]string{{"r2:1"}}},
+	}})
+
+	if !cl.HasReplicas() {
+		t.Fatal("a declared replica anywhere must flip HasReplicas")
+	}
+
+	cl.Apply(Topology{Shards: []ShardTopology{{Masters: [][]string{{"m1:1"}}, Replicas: [][]string{{}}}}})
+
+	if cl.HasReplicas() {
+		t.Fatal("empty replica groups do not count as replicas")
+	}
+
+	cl.Apply(Topology{})
+}
+
+func TestSnapshot(t *testing.T) {
+	cl := newTestCluster(true, Topology{Shards: []ShardTopology{
+		{Masters: [][]string{{"snap-m1:1"}}, Replicas: [][]string{{"snap-r1:1"}}},
+		{Masters: [][]string{{"snap-m2:1"}}},
+	}})
+	defer cl.Apply(Topology{})
+
+	rows := cl.Snapshot()
+	if len(rows) != 3 {
+		t.Fatalf("rows = %d, want 3", len(rows))
+	}
+
+	byAddr := map[string]ServerSnapshot{}
+	for _, r := range rows {
+		byAddr[r.Addr] = r
+	}
+
+	m1 := byAddr["snap-m1:1"]
+	if m1.Shard != 1 || m1.Role != Master || m1.State != StateNotConnected || m1.Frozen {
+		t.Fatalf("m1 = %+v", m1)
+	}
+
+	r1 := byAddr["snap-r1:1"]
+	if r1.Shard != 1 || r1.Role != Replica {
+		t.Fatalf("r1 = %+v", r1)
+	}
+
+	if byAddr["snap-m2:1"].Shard != 2 {
+		t.Fatalf("m2 = %+v", byAddr["snap-m2:1"])
+	}
+
+	// A marked error must surface as Frozen without any dial.
+	srv, err := cl.Pick(1, Master, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv.MarkError()
+
+	for _, r := range cl.Snapshot() {
+		if r.Addr == srv.Addr() && !r.Frozen {
+			t.Fatalf("marked server not frozen in snapshot: %+v", r)
+		}
+
+		if r.State == StateConnected || r.State == StateConnecting {
+			t.Fatalf("snapshot must not dial: %+v", r)
+		}
+	}
+}

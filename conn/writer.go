@@ -2,6 +2,7 @@ package conn
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"syscall"
@@ -20,7 +21,8 @@ func (c *Conn) enqueue(pkt wire.Packet, timeout time.Duration) error {
 	case c.writeCh <- pkt:
 		return nil
 	case <-c.closed:
-		return c.closeErr()
+		// The packet never entered the queue.
+		return fmt.Errorf("%w: %w", ErrNeverSent, c.closeErr())
 	default:
 	}
 
@@ -39,7 +41,7 @@ func (c *Conn) enqueue(pkt wire.Packet, timeout time.Duration) error {
 		c.met.dropped(dropQueueFull).Inc()
 		return ErrQueueFull
 	case <-c.closed:
-		return c.closeErr()
+		return fmt.Errorf("%w: %w", ErrNeverSent, c.closeErr())
 	}
 }
 
@@ -82,6 +84,8 @@ func (c *Conn) writeLoop() {
 			}
 		}
 
+		c.markPicked(pay)
+
 		if cap(hdrs) < len(pay) {
 			hdrs = make([][wire.HeaderSize]byte, len(pay))
 		}
@@ -102,12 +106,52 @@ func (c *Conn) writeLoop() {
 		c.met.bytesOut.Add(uint64(n))
 
 		if err != nil {
+			// Downgrade packets the socket provably never took before
+			// the close classifies and rejects the waiters.
+			c.unmarkUnwritten(pay, n)
 			c.close(writeCloseReason(err), err)
 			c.drainWriteQueue()
 
 			return
 		}
 	}
+}
+
+// markPicked records that the writer took these packets into a write:
+// from here on their loss classifies as "sent" unless a failed write
+// proves otherwise (uncertain ⇒ sent).
+func (c *Conn) markPicked(pkts []wire.Packet) {
+	c.mu.Lock()
+	for _, p := range pkts {
+		if p.Seq == 0 {
+			continue // notifications and control carry no pending entry
+		}
+
+		if cl, ok := c.pending[pendingKey(p.Type, p.Seq)]; ok && !cl.tomb {
+			cl.picked = true
+		}
+	}
+	c.mu.Unlock()
+}
+
+// unmarkUnwritten reverts the picked mark of packets lying entirely at
+// or beyond the byte count a failed vectored write accepted: those
+// provably never reached the network. The straddling packet and
+// everything before it stay classified as sent.
+func (c *Conn) unmarkUnwritten(pkts []wire.Packet, accepted int64) {
+	c.mu.Lock()
+
+	off := int64(0)
+	for _, p := range pkts {
+		if off >= accepted && p.Seq != 0 {
+			if cl, ok := c.pending[pendingKey(p.Type, p.Seq)]; ok && !cl.tomb {
+				cl.picked = false
+			}
+		}
+
+		off += int64(wire.HeaderSize + len(p.Payload))
+	}
+	c.mu.Unlock()
 }
 
 func (c *Conn) drainWriteQueue() {

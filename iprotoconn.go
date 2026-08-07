@@ -85,6 +85,7 @@ package iprotoconn
 
 import (
 	"context"
+	"errors"
 
 	iproto "github.com/adventures-team/go-iproto"
 
@@ -224,6 +225,7 @@ var (
 	ErrShuttingDown       = conn.ErrShuttingDown
 	ErrTypeHandledLocally = server.ErrTypeHandledLocally
 	ErrNoShard            = dispatch.ErrNoShard
+	ErrNotExecuted        = dispatch.ErrNotExecuted
 	ErrStrictUnmarshal    = server.ErrStrictUnmarshal
 	ErrDuplicateType      = server.ErrDuplicateType
 	ErrMuxFrozen          = server.ErrMuxFrozen
@@ -235,6 +237,53 @@ func NewMux() *Mux { return server.NewMux() }
 // PeerFrom extracts the Peer injected into every handler invocation's
 // context.
 func PeerFrom(ctx context.Context) (Peer, bool) { return server.PeerFrom(ctx) }
+
+// ServerState is one row of [Client.ClusterState]: a server's
+// instantaneous view — address, 1-based shard, role (master or replica
+// collection membership), connection state, freeze flag — plus the
+// shard's circuit-breaker state, repeated on every row of the shard.
+type ServerState struct {
+	cluster.ServerSnapshot
+
+	// Breaker is the shard-level circuit breaker state (Closed /
+	// Open / HalfOpen), identical for all rows of one shard.
+	Breaker breaker.State
+}
+
+// ConnState is a server's connection state in [ServerState]:
+// [StateNotConnected] (never connected; a failed dial shows here,
+// typically with Frozen set), [StateConnecting] (dial in flight),
+// [StateConnected], or [StateClosed] (the connection existed and is
+// gone; the next use demand-dials).
+type ConnState = cluster.ConnState
+
+// Connection states of [ConnState].
+const (
+	StateNotConnected = cluster.StateNotConnected
+	StateConnecting   = cluster.StateConnecting
+	StateConnected    = cluster.StateConnected
+	StateClosed       = cluster.StateClosed
+)
+
+// RequestNotExecuted reports whether err guarantees that the request
+// was not executed: provably, no attempt of the call reached the wire.
+// It is the safe-to-retry predicate for non-idempotent operations — a
+// caller may re-issue a write if and only if this returns true. A
+// false result means "maybe executed", not "executed".
+//
+// The guarantee holds (true) for: [ErrNoShard], [ErrNoServers] and
+// [ErrTypeHandledLocally] failures, request marshaling errors, a
+// circuit-breaker fast-fail before any attempt ([ErrBreakerOpen] with
+// no attempt started), calls all of whose attempts failed before being
+// written ([ErrQueueFull], [ErrMaxInFlight], [ErrShuttingDown],
+// connect failures), and every [Client.Notify] failure. Errors after
+// an attempt may have reached the wire — [ErrTimeout], [ErrConnClosed]
+// mid-flight, or any final error of a call with a sent attempt —
+// report false. When the implementation cannot prove the guarantee, it
+// reports false.
+func RequestNotExecuted(err error) bool {
+	return err != nil && errors.Is(err, ErrNotExecuted)
+}
 
 // Sharder supplies request-carried shard routing: when the request
 // type implements it and [WithShard] is absent, [Client.Call],

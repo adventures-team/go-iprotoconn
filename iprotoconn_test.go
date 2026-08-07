@@ -10,9 +10,12 @@ import (
 	"net"
 	"strconv"
 	"strings"
+
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/adventures-team/go-iprotoconn/breaker"
 
 	"github.com/adventures-team/go-iprotoconn/metrics"
 	"github.com/adventures-team/go-iprotoconn/server"
@@ -151,7 +154,7 @@ func (f fakeSource) GetStrings(p string, d []string) []string {
 
 func quiet() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
 
-func startServer(t *testing.T, mux *Mux) string {
+func startServer(t testing.TB, mux *Mux) string {
 	t.Helper()
 	src := fakeSource{}
 	srv, err := NewServer(context.Background(), src, mux, WithLogger(quiet()))
@@ -175,7 +178,7 @@ func startServer(t *testing.T, mux *Mux) string {
 	return ln.Addr().String()
 }
 
-func mkClient(t *testing.T, cfg fakeSource) *Client {
+func mkClient(t testing.TB, cfg fakeSource) *Client {
 	t.Helper()
 	if _, ok := cfg["/request-timeout"]; !ok {
 		cfg["/request-timeout"] = "2s"
@@ -193,7 +196,7 @@ func mkClient(t *testing.T, cfg fakeSource) *Client {
 }
 
 // deadAddr reserves an address that refuses connections.
-func deadAddr(t *testing.T) string {
+func deadAddr(t testing.TB) string {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -661,5 +664,76 @@ func TestE2EPrefixClassifier(t *testing.T) {
 	var e *Error
 	if !errors.As(err, &e) || e.Class != OutcomeSoft {
 		t.Fatalf("prefix classifier must see the status: %v", err)
+	}
+}
+
+// TestRequestNotExecuted pins the root-level safe-to-retry predicate.
+func TestRequestNotExecuted(t *testing.T) {
+	if RequestNotExecuted(nil) {
+		t.Fatal("nil error must not report not-executed")
+	}
+
+	cl := mkClient(t, fakeSource{"/masters": deadAddr(t), "/request-timeout": "300ms"})
+
+	var resp EchoResp
+	err := cl.Call(context.Background(), EchoReq{ID: 1}, &resp)
+	if !RequestNotExecuted(err) {
+		t.Fatalf("connect failure: %v, want not-executed", err)
+	}
+
+	// A marshaling failure never leaves the process.
+	err = cl.Call(context.Background(), badMarshalReq{}, nil)
+	if !RequestNotExecuted(err) {
+		t.Fatalf("marshal failure: %v, want not-executed", err)
+	}
+}
+
+type badMarshalReq struct{}
+
+func (badMarshalReq) Cmd() uint32 { return 0x77 }
+
+func (badMarshalReq) MarshalIProto([]byte) ([]byte, error) {
+	return nil, errors.New("boom")
+}
+
+// TestClusterState pins the introspection snapshot: side-effect-free
+// rows with connection state, freeze flag and breaker state.
+func TestClusterState(t *testing.T) {
+	mux := NewMux()
+	MustHandle(mux, func(_ context.Context, req *EchoReq) *EchoResp {
+		return &EchoResp{ID: req.ID}
+	})
+
+	addr := startServer(t, mux)
+	cl := mkClient(t, fakeSource{"/masters": addr})
+
+	// Before any call: known address, nothing connected, nothing frozen.
+	rows := cl.ClusterState()
+	if len(rows) != 1 {
+		t.Fatalf("rows = %d, want 1", len(rows))
+	}
+
+	if r := rows[0]; r.Addr != addr || r.Shard != 1 || r.Role != Master ||
+		r.State != StateNotConnected || r.Frozen || r.Breaker != breaker.Closed {
+		t.Fatalf("initial row = %+v", r)
+	}
+
+	var resp EchoResp
+	if err := cl.Call(context.Background(), EchoReq{ID: 7}, &resp); err != nil {
+		t.Fatal(err)
+	}
+
+	if r := cl.ClusterState()[0]; r.State != StateConnected || r.Frozen {
+		t.Fatalf("after call: %+v, want connected and unfrozen", r)
+	}
+
+	// A dead endpoint: the failed dial leaves NotConnected + Frozen.
+	dead := mkClient(t, fakeSource{"/masters": deadAddr(t), "/request-timeout": "300ms"})
+	if err := dead.Call(context.Background(), EchoReq{ID: 1}, &resp); err == nil {
+		t.Fatal("call to dead endpoint must fail")
+	}
+
+	if r := dead.ClusterState()[0]; r.State != StateNotConnected || !r.Frozen {
+		t.Fatalf("dead endpoint row = %+v, want not_connected and frozen", r)
 	}
 }

@@ -34,6 +34,13 @@ var (
 	ErrQueueFull    = errors.New("iproto: write queue full")
 	ErrShuttingDown = errors.New("iproto: connection shutting down")
 	ErrMaxInFlight  = errors.New("iproto: max in-flight requests reached")
+
+	// ErrNeverSent wraps a connection-loss rejection whose request
+	// provably never reached the network: it was still in the
+	// write queue, lay entirely beyond the bytes a failed write
+	// accepted, or was submitted to an already-closed connection. The
+	// dispatch layer may replay such requests safely.
+	ErrNeverSent = errors.New("iproto: request never reached the network")
 )
 
 // Role is the network role, fixed at establishment.
@@ -130,6 +137,7 @@ type Conn struct {
 	pending    map[uint64]*call
 	inFlight   int
 	inHandlers int // running inbound handler goroutines
+	tombs      int // live tombstones; capped at GetMaxInFlight
 	inReqs     map[uint32]context.CancelFunc
 	sweepAt    time.Time
 
@@ -146,6 +154,7 @@ type call struct {
 	payload []byte
 	err     error
 	tomb    bool
+	picked  bool // the writer took the packet into a write
 	exp     time.Time
 	grace   time.Duration // tombstone lifetime on cancellation
 }
@@ -267,15 +276,25 @@ func (c *Conn) Invoke(ctx context.Context, typ uint32, payload []byte) ([]byte, 
 		c.cancelAttempt(typ, seq)
 		return nil, ctx.Err()
 	case <-c.closed:
-		return nil, c.closeErr()
+		// close() signals c.closed before rejecting pending entries;
+		// wait for the rejection so the error carries the sent /
+		// never-sent classification.
+		<-cl.done
+		return nil, cl.err
 	}
 }
 
 // Notify sends a fire-and-forget message (sequence number 0).
 func (c *Conn) Notify(ctx context.Context, typ uint32, payload []byte) error {
 	c.mu.Lock()
-	shutting := c.shutting
+	shutting, closedErr := c.shutting, c.err
 	c.mu.Unlock()
+
+	if closedErr != nil {
+		// Already closed: the packet provably never entered the queue
+		// — distinct from the graceful-drain refusal below.
+		return fmt.Errorf("%w: %w", ErrNeverSent, closedErr)
+	}
 
 	if shutting {
 		return ErrShuttingDown
@@ -298,7 +317,7 @@ func (c *Conn) register(typ uint32, grace time.Duration) (uint32, *call, error) 
 	defer c.mu.Unlock()
 
 	if c.err != nil {
-		return 0, nil, c.err
+		return 0, nil, fmt.Errorf("%w: %w", ErrNeverSent, c.err)
 	}
 
 	if c.shutting {
@@ -329,9 +348,18 @@ func (c *Conn) unregister(typ, seq uint32) {
 	}
 }
 
+// errTombstoneOverflow is the close error of a connection recycled
+// because its tombstone count exceeded the cap: the peer accepts
+// requests but does not answer them, so the correlation state would
+// otherwise grow with the request rate.
+var errTombstoneOverflow = errors.New("iproto: tombstone cap exceeded")
+
 // cancelAttempt converts the pending entry into a tombstone — living
 // for the message's own deadline budget, or tombGrace when it had
-// none — and sends a best-effort Cancel control message.
+// none — and sends a best-effort Cancel control message. Tombstones
+// are capped in number at GetMaxInFlight() (0 = uncapped); exceeding
+// the cap forcibly recycles the connection, bounding memory against a
+// peer that never answers.
 func (c *Conn) cancelAttempt(typ, seq uint32) {
 	c.mu.Lock()
 
@@ -345,8 +373,21 @@ func (c *Conn) cancelAttempt(typ, seq uint32) {
 		cl.tomb = true
 		cl.exp = time.Now().Add(grace)
 		c.inFlight--
+		c.tombs++
 	}
+
+	overflow := ok && c.tombs > c.cfg.GetMaxInFlight() && c.cfg.GetMaxInFlight() > 0
 	c.mu.Unlock()
+
+	if overflow {
+		c.log.Error("tombstone cap exceeded: recycling connection",
+			ilog.Event("tombstone_overflow"), slog.Int("cap", c.cfg.GetMaxInFlight()))
+		// The abort records iproto_connections_closed_total with the
+		// tombstone_overflow reason.
+		c.Abort("tombstone_overflow", errTombstoneOverflow)
+
+		return
+	}
 
 	if !ok {
 		return
@@ -379,6 +420,7 @@ func (c *Conn) sweepTombstonesLocked() {
 	for k, cl := range c.pending {
 		if cl.tomb && now.After(cl.exp) {
 			delete(c.pending, k)
+			c.tombs--
 		}
 	}
 }
@@ -513,10 +555,17 @@ func (c *Conn) close(reason string, err error) {
 
 		for _, cl := range pending {
 			if cl.tomb {
-				continue
+				continue // tombstoned entries are not pending
 			}
 
 			cl.err = wrapped
+			if !cl.picked {
+				// Provably never reached the network: still in the
+				// write queue at teardown, or beyond a failed write's
+				// accepted bytes.
+				cl.err = fmt.Errorf("%w: %w", ErrNeverSent, wrapped)
+			}
+
 			close(cl.done)
 		}
 		// close runs on whatever goroutine triggered it (possibly a

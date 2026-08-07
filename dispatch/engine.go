@@ -11,6 +11,7 @@ import (
 
 	"github.com/adventures-team/go-iprotoconn/breaker"
 	"github.com/adventures-team/go-iprotoconn/cluster"
+	"github.com/adventures-team/go-iprotoconn/conn"
 	"github.com/adventures-team/go-iprotoconn/ilog"
 	"github.com/adventures-team/go-iprotoconn/internal/safe"
 	"github.com/adventures-team/go-iprotoconn/metrics"
@@ -134,6 +135,26 @@ func (e *Engine) retryMetric(shardLabel metrics.Labels, kind string) metrics.Cou
 	return e.met.Counter("iproto_retries_total", labels)
 }
 
+// ShardBreakerState reports the shard's circuit-breaker state for
+// introspection, without creating state for untouched shards (those
+// report Closed — the breaker they would get).
+func (e *Engine) ShardBreakerState(shard int) breaker.State {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	if ss, ok := e.shards[shard]; ok {
+		return ss.brk.State()
+	}
+
+	return breaker.Closed
+}
+
+// replayMetric resolves the never-sent replay counter for one server;
+// replays are rare events, so per-event resolution is fine.
+func (e *Engine) replayMetric(addr string) metrics.Counter {
+	return e.met.Counter("iproto_replays_total", metrics.Labels{metrics.L("server", addr)})
+}
+
 // scopeCluster is the cluster-wide retry budget scope value.
 const scopeCluster = "cluster"
 
@@ -142,6 +163,36 @@ const (
 	opCall   = "call"
 	opNotify = "notify"
 )
+
+// notExecuted marks err with the not-executed guarantee: the
+// call provably had no attempt reach the wire.
+func notExecuted(err error) error {
+	return fmt.Errorf("%w: %w", ErrNotExecuted, err)
+}
+
+// shouldFreeze decides the server-freeze policy per failure class
+// : connect-class failures and hard application errors always
+// freeze; an established-connection loss freezes only while the live
+// topology declares no replicas — with replicas present, a keep-alive
+// recycle must not demote a healthy server, and the circuit breaker
+// guards against repeated losses.
+func (e *Engine) shouldFreeze(r attemptResult) bool {
+	if r.out == breaker.OutcomeHard || r.connectFail {
+		return true
+	}
+
+	return !e.cl.HasReplicas()
+}
+
+// sentToWire reports whether an attempt that failed with err may have
+// reached the wire. Pre-enqueue conn failures provably did not; when
+// uncertain, the answer is true (uncertain ⇒ maybe executed).
+func sentToWire(err error) bool {
+	return !errors.Is(err, conn.ErrNeverSent) &&
+		!errors.Is(err, conn.ErrQueueFull) &&
+		!errors.Is(err, conn.ErrMaxInFlight) &&
+		!errors.Is(err, conn.ErrShuttingDown)
+}
 
 func (e *Engine) budgetFor(shard int) *budget {
 	key := scopeCluster
@@ -234,12 +285,12 @@ func (e *Engine) Notify(ctx context.Context, cmd uint32, payload []byte, o Optio
 
 	shard, err := e.shardFor(o)
 	if err != nil {
-		return err
+		return notExecuted(err)
 	}
 
 	brk := e.shardStateFor(shard).brk
 	if !brk.Allow() {
-		return &Error{Class: breaker.OutcomeNetwork, Op: opNotify, Err: ErrBreakerOpen}
+		return &Error{Class: breaker.OutcomeNetwork, Op: opNotify, Err: notExecuted(ErrBreakerOpen)}
 	}
 
 	e.budgetFor(shard).recordOriginal()
@@ -247,20 +298,46 @@ func (e *Engine) Notify(ctx context.Context, cmd uint32, payload []byte, o Optio
 	srv, err := e.cl.Pick(shard, o.From, nil)
 	if err != nil {
 		brk.Record(breaker.OutcomeNetwork)
-		return &Error{Class: breaker.OutcomeNetwork, Op: opNotify, Err: err}
+		return &Error{Class: breaker.OutcomeNetwork, Op: opNotify, Err: notExecuted(err)}
 	}
 
 	cn, err := srv.Conn(ctx)
 	if err != nil {
+		srv.MarkError() // connect-class: always freezes
 		brk.Record(breaker.OutcomeNetwork)
-		return &Error{Class: breaker.OutcomeNetwork, Op: opNotify, Server: srv.Addr(), Err: err}
+
+		return &Error{Class: breaker.OutcomeNetwork, Op: opNotify, Server: srv.Addr(), Err: notExecuted(err)}
 	}
 
-	if err := cn.Notify(ctx, cmd, payload); err != nil {
-		srv.MarkError()
-		brk.Record(breaker.OutcomeNetwork)
+	// A notification failure is always not-executed: enqueue is the
+	// send, and a failed enqueue leaves nothing on the wire.
+	err = cn.Notify(ctx, cmd, payload)
+	if err != nil && errors.Is(err, conn.ErrNeverSent) && e.cfg.GetNeverSentReplay() {
+		// One free replay: nothing reached the wire, and the
+		// demand dial below reconnects to the same server.
+		e.replayMetric(srv.Addr()).Inc()
+		e.log.Debug("replaying never-sent notification",
+			ilog.MsgType(cmd), slog.String("server", srv.Addr()))
 
-		return &Error{Class: breaker.OutcomeNetwork, Op: opNotify, Server: srv.Addr(), Err: err}
+		if cn, err = srv.Conn(ctx); err == nil {
+			err = cn.Notify(ctx, cmd, payload)
+		}
+	}
+
+	if err != nil {
+		// A never-sent loss carries no health penalty: the
+		// connection recycled under us, nothing more. Other losses are
+		// established-loss-class: they feed the breaker, and freeze
+		// only while the topology has no replicas.
+		if !errors.Is(err, conn.ErrNeverSent) {
+			if !e.cl.HasReplicas() {
+				srv.MarkError()
+			}
+
+			brk.Record(breaker.OutcomeNetwork)
+		}
+
+		return &Error{Class: breaker.OutcomeNetwork, Op: opNotify, Server: srv.Addr(), Err: notExecuted(err)}
 	}
 
 	brk.Record(breaker.OutcomeOK)
@@ -278,13 +355,13 @@ func (e *Engine) Do(ctx context.Context, cmd uint32, payload []byte, o Options) 
 
 	shard, err := e.shardFor(o)
 	if err != nil {
-		return nil, err
+		return nil, notExecuted(err)
 	}
 
 	ss := e.shardStateFor(shard)
 	if !ss.brk.Allow() {
 		// Fast fail: no attempt, no budget consumption.
-		return nil, &Error{Class: breaker.OutcomeNetwork, Op: opCall, Err: ErrBreakerOpen}
+		return nil, &Error{Class: breaker.OutcomeNetwork, Op: opCall, Err: notExecuted(ErrBreakerOpen)}
 	}
 
 	bud := e.budgetFor(shard)
@@ -326,10 +403,13 @@ func (e *Engine) Do(ctx context.Context, cmd uint32, payload []byte, o Options) 
 }
 
 type attemptResult struct {
-	payload []byte
-	out     breaker.Outcome
-	err     error
-	srv     *cluster.Server
+	payload     []byte
+	out         breaker.Outcome
+	err         error
+	srv         *cluster.Server
+	sent        bool // the attempt may have reached the wire
+	neverSent   bool // connection lost with the request provably unsent
+	connectFail bool // no connection could be established (connect-class)
 }
 
 // raceState is one round of the dispatch state machine: an initial
@@ -353,6 +433,8 @@ type raceState struct {
 	outstanding int
 	gotResponse bool
 	unsafe      bool
+	anySent     bool // some attempt may have reached the wire
+	replayed    bool // the one free never-sent replay was used
 }
 
 func (e *Engine) race(ctx context.Context, cmd uint32, payload []byte, o Options,
@@ -371,7 +453,7 @@ func (e *Engine) race(ctx context.Context, cmd uint32, payload []byte, o Options
 		*tries--
 
 		return breaker.OutcomeNetwork, nil,
-			&Error{Class: breaker.OutcomeNetwork, Op: opCall, Err: err}
+			&Error{Class: breaker.OutcomeNetwork, Op: opCall, Err: notExecuted(err)}
 	}
 
 	// Hedging trigger: once per message, gated on the
@@ -444,11 +526,32 @@ func (st *raceState) hedge() {
 	}
 }
 
+// tryReplay performs the one free never-sent replay: the same
+// server (the loss was most likely a keep-alive recycle; the demand
+// dial reconnects), outside every retry accounting — no try counted,
+// no budget consumed, no backoff, Safe-flag state ignored.
+func (st *raceState) tryReplay(r attemptResult) bool {
+	if st.replayed || r.srv == nil || st.total.Err() != nil || !st.e.cfg.GetNeverSentReplay() {
+		return false
+	}
+
+	st.replayed = true
+	st.outstanding++
+	st.e.replayMetric(r.srv.Addr()).Inc()
+	st.e.log.Debug("replaying never-sent request",
+		ilog.MsgType(st.cmd), slog.String("server", r.srv.Addr()))
+
+	go st.e.attempt(st.total, st.cmd, st.payload, st.o, r.srv, st.results)
+
+	return true
+}
+
 // onResult consumes one attempt outcome; done reports that the race is
 // decided.
 func (st *raceState) onResult(r attemptResult) (breaker.Outcome, []byte, bool, error) {
 	st.outstanding--
 	st.gotResponse = true
+	st.anySent = st.anySent || r.sent
 
 	if st.outstanding > 0 {
 		st.unsafe = true // a response arrived while others are in flight
@@ -477,11 +580,20 @@ func (st *raceState) onResult(r attemptResult) (breaker.Outcome, []byte, bool, e
 // the budget or the breaker is named on the returned error, so callers
 // can match [ErrBudgetExhausted]/[ErrBreakerOpen] with [errors.Is].
 func (st *raceState) onFailure(r attemptResult) (breaker.Outcome, []byte, bool, error) {
-	if r.srv != nil {
-		r.srv.MarkError() // freeze + move to tail
+	if r.neverSent && st.tryReplay(r) {
+		return 0, nil, false, nil
 	}
 
-	st.ss.brk.Record(r.out)
+	if !r.neverSent {
+		// A never-sent loss carries no health penalty. Every
+		// other failure feeds the breaker; whether it also freezes the
+		// server depends on its class and the topology.
+		if r.srv != nil && st.e.shouldFreeze(r) {
+			r.srv.MarkError() // freeze + move to tail
+		}
+
+		st.ss.brk.Record(r.out)
+	}
 
 	addr := serverAddr(r.srv)
 	lastErr := &Error{Class: r.out, Op: opCall, Server: addr, Err: r.err}
@@ -505,6 +617,11 @@ func (st *raceState) onFailure(r attemptResult) (breaker.Outcome, []byte, bool, 
 			lastErr.Err = fmt.Errorf("%w; last attempt: %w", deny, r.err)
 		}
 
+		if !st.anySent {
+			// Every attempt provably failed before the wire.
+			lastErr.Err = notExecuted(lastErr.Err)
+		}
+
 		return lastErr.Class, nil, true, lastErr
 	}
 	// Otherwise wait: a still-pending attempt may yet succeed
@@ -522,9 +639,14 @@ func (st *raceState) onTimeout(caller context.Context) (breaker.Outcome, []byte,
 		err = caller.Err()
 	}
 
+	wrapped := fmt.Errorf("%w: %w", ErrTimeout, err)
+	if !st.anySent && st.outstanding == 0 {
+		// No attempt reached the wire and none is still trying.
+		wrapped = notExecuted(wrapped)
+	}
+
 	return breaker.OutcomeNetwork, nil,
-		&Error{Class: breaker.OutcomeNetwork, Op: opCall,
-			Err: fmt.Errorf("%w: %w", ErrTimeout, err)}
+		&Error{Class: breaker.OutcomeNetwork, Op: opCall, Err: wrapped}
 }
 
 func serverAddr(srv *cluster.Server) string {
@@ -589,9 +711,9 @@ func (e *Engine) sleepBackoff(total context.Context, n int) bool {
 // until the total timeout.
 func (e *Engine) attempt(ctx context.Context, cmd uint32, payload []byte, o Options,
 	srv *cluster.Server, results chan<- attemptResult) {
-	sent := false
+	delivered := false
 	send := func(r attemptResult) {
-		sent = true
+		delivered = true
 
 		results <- r
 	}
@@ -604,14 +726,17 @@ func (e *Engine) attempt(ctx context.Context, cmd uint32, payload []byte, o Opti
 
 		safe.Log(e.log, "dispatch attempt", r)
 
-		if !sent {
-			send(attemptResult{out: breaker.OutcomeNetwork, err: safe.Err(r), srv: srv})
+		if !delivered {
+			// A panic mid-attempt cannot prove the request stayed off
+			// the wire: classify as sent (uncertain ⇒ sent).
+			send(attemptResult{out: breaker.OutcomeNetwork, err: safe.Err(r), srv: srv, sent: true})
 		}
 	}()
 
 	cn, err := srv.Conn(ctx)
 	if err != nil {
-		send(attemptResult{out: breaker.OutcomeNetwork, err: err, srv: srv})
+		// Connect failure: nothing was sent.
+		send(attemptResult{out: breaker.OutcomeNetwork, err: err, srv: srv, sent: false, connectFail: true})
 		return
 	}
 
@@ -626,20 +751,22 @@ func (e *Engine) attempt(ctx context.Context, cmd uint32, payload []byte, o Opti
 
 	resp, err := cn.Invoke(actx, cmd, payload)
 	if err != nil {
-		send(attemptResult{out: breaker.OutcomeNetwork, err: err, srv: srv})
+		send(attemptResult{out: breaker.OutcomeNetwork, err: err, srv: srv,
+			sent: sentToWire(err), neverSent: errors.Is(err, conn.ErrNeverSent)})
+
 		return
 	}
 
 	out := e.classify(o.Classifier, cmd, resp)
 	if out == breaker.OutcomeHard {
-		send(attemptResult{out: out, srv: srv,
+		send(attemptResult{out: out, srv: srv, sent: true,
 			err: errors.New("hard error (classified by response classifier)")})
 		e.pool.Put(resp)
 
 		return
 	}
 
-	send(attemptResult{payload: resp, out: out, srv: srv})
+	send(attemptResult{payload: resp, out: out, srv: srv, sent: true})
 }
 
 // classify runs the user classifier, containing panics: a panicking

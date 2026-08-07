@@ -150,6 +150,56 @@ func (s *Server) Frozen(freeze time.Duration) bool {
 	return last != 0 && time.Since(time.Unix(0, last)) < freeze
 }
 
+// ConnState is a server's instantaneous connection state: the
+// introspection counterpart of the demand-dial lifecycle.
+type ConnState uint8
+
+const (
+	// StateNotConnected — never connected; a previously failed dial
+	// also shows as NotConnected (typically with Frozen set).
+	StateNotConnected ConnState = iota
+	// StateConnecting — a dial is in flight.
+	StateConnecting
+	// StateConnected — a live connection exists.
+	StateConnected
+	// StateClosed — the connection existed and is gone; the next use
+	// demand-dials.
+	StateClosed
+)
+
+// String returns the state name as exposed to health endpoints.
+func (cs ConnState) String() string {
+	switch cs {
+	case StateNotConnected:
+		return "not_connected"
+	case StateConnecting:
+		return "connecting"
+	case StateConnected:
+		return "connected"
+	case StateClosed:
+		return "closed"
+	default:
+		return "unknown"
+	}
+}
+
+// connState derives the instantaneous state; never dials.
+func (s *Server) connState() ConnState {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	switch {
+	case s.dialing != nil:
+		return StateConnecting
+	case s.cn == nil:
+		return StateNotConnected
+	case s.cn.IsClosed():
+		return StateClosed
+	default:
+		return StateConnected
+	}
+}
+
 // selectable reports whether selection may return this server: it is
 // referenced and not administratively disabled. Servers without a
 // connection stay selectable — selection triggers a demand dial.

@@ -387,6 +387,14 @@ the redial gives up, the server is still dialed on demand by the next
 routed message. All of this feeds the freeze/selection machinery above,
 so callers keep getting the healthiest available server.
 
+While an endpoint is dialing (or backing off), callers by default wait
+up to `/connection-wait-timeout` (1 s) for the connection — the right
+trade-off for an application server, where a short wait is cheaper than
+a surfaced error. Setting `/fail-on-cutoff = true` flips this to
+proxy-style behaviour: requests against an offline endpoint fail
+immediately with a distinct error while the dial proceeds in the
+background.
+
 ## Retries, timeouts and the circuit breaker
 
 Every call runs under two clocks: `/request-timeout` (500 ms) is the

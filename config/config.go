@@ -95,6 +95,7 @@ const (
 	DefaultRetryBackoffMultiplier = 5.0
 	DefaultRetryBackoffCap        = 500 * time.Millisecond
 	DefaultMaxBulkSize            = 100
+	DefaultNeverSentReplay        = true
 
 	DefaultBreakerErrorThreshold = 0.5
 	DefaultBreakerWindow         = 20
@@ -262,6 +263,10 @@ func (c dispatchConfig) GetRetryBackoffMultiplier() float64 {
 func (c dispatchConfig) GetRetryBackoffCap() time.Duration {
 	return c.src.GetDuration("/retry-backoff-cap", DefaultRetryBackoffCap)
 }
+func (c dispatchConfig) GetNeverSentReplay() bool {
+	return c.src.GetBool("/never-sent-replay", DefaultNeverSentReplay)
+}
+
 func (c dispatchConfig) GetMaxBulkSize() int {
 	return c.src.GetInt("/max-bulk-size", DefaultMaxBulkSize)
 }

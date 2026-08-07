@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/adventures-team/go-iprotoconn/conn"
@@ -102,6 +103,8 @@ type ShardTopology struct {
 type Cluster struct {
 	deps Deps
 
+	hasReplicas atomic.Bool // any replica in the live topology
+
 	mu     sync.Mutex
 	shards []*shard
 }
@@ -110,6 +113,58 @@ type Cluster struct {
 func New(deps Deps) *Cluster {
 	deps.fill()
 	return &Cluster{deps: deps}
+}
+
+// HasReplicas reports whether the live topology declares any replica,
+// cluster-wide; re-evaluated on every Apply. The dispatch layer
+// consults it for the freeze decision on established-connection
+// losses.
+func (c *Cluster) HasReplicas() bool { return c.hasReplicas.Load() }
+
+// ServerSnapshot is one row of [Cluster.Snapshot]: a server's
+// instantaneous, side-effect-free view.
+type ServerSnapshot struct {
+	Addr   string
+	Shard  int       // 1-based
+	Role   RolePref  // Master or Replica: the collection membership
+	State  ConnState // never triggers a dial
+	Frozen bool      // inside the freeze window
+}
+
+// Snapshot reports every server of the live topology, in selection
+// order, without side effects (no dials). Rows are individually
+// consistent but not synchronized with each other.
+func (c *Cluster) Snapshot() []ServerSnapshot {
+	freeze := c.deps.Config.GetServerFreezeDuration()
+
+	c.mu.Lock()
+	shards := c.shards
+	c.mu.Unlock()
+
+	var out []ServerSnapshot
+
+	for _, sh := range shards {
+		out = appendSnapshots(out, sh.num, Master, sh.masters, freeze)
+		out = appendSnapshots(out, sh.num, Replica, sh.replicas, freeze)
+	}
+
+	return out
+}
+
+func appendSnapshots(out []ServerSnapshot, shard int, role RolePref, groups []*group, freeze time.Duration) []ServerSnapshot {
+	for _, g := range groups {
+		for _, s := range g.snapshot() {
+			out = append(out, ServerSnapshot{
+				Addr:   s.Addr(),
+				Shard:  shard,
+				Role:   role,
+				State:  s.connState(),
+				Frozen: s.Frozen(freeze),
+			})
+		}
+	}
+
+	return out
 }
 
 // ShardCount returns the number of configured shards.
