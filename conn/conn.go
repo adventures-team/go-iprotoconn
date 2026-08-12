@@ -124,6 +124,7 @@ type Conn struct {
 	met  connMetrics
 
 	writeCh chan wire.Packet
+	readArm wire.Armer // reader-owned deadline state (bounded slack)
 
 	closed    chan struct{}
 	closeOnce sync.Once
@@ -409,8 +410,13 @@ func (c *Conn) cancelAttempt(typ, seq uint32) {
 }
 
 // sweepTombstonesLocked drops expired tombstones; called under c.mu at
-// a low rate from the register path.
+// a low rate from the register path. With no tombstones outstanding —
+// the common case — it returns before reading the clock.
 func (c *Conn) sweepTombstonesLocked() {
+	if c.tombs == 0 {
+		return
+	}
+
 	now := time.Now()
 	if now.Before(c.sweepAt) {
 		return

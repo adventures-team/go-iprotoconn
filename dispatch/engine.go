@@ -293,7 +293,7 @@ func (e *Engine) Notify(ctx context.Context, cmd uint32, payload []byte, o Optio
 		return &Error{Class: breaker.OutcomeNetwork, Op: opNotify, Err: notExecuted(ErrBreakerOpen)}
 	}
 
-	e.budgetFor(shard).recordOriginal()
+	e.budgetFor(shard).recordOriginal(time.Now().Unix())
 
 	srv, err := e.cl.Pick(shard, o.From, nil)
 	if err != nil {
@@ -365,7 +365,7 @@ func (e *Engine) Do(ctx context.Context, cmd uint32, payload []byte, o Options) 
 	}
 
 	bud := e.budgetFor(shard)
-	bud.recordOriginal()
+	bud.recordOriginal(time.Now().Unix())
 
 	tries := 0
 	softK := 0
@@ -439,7 +439,7 @@ type raceState struct {
 
 func (e *Engine) race(ctx context.Context, cmd uint32, payload []byte, o Options,
 	shard int, ss *shardState, bud *budget, tries *int) (breaker.Outcome, []byte, error) {
-	total, cancel := context.WithTimeout(ctx, o.Timeout)
+	total, cancel := callCtx(ctx, o.Timeout)
 	defer cancel()
 
 	st := &raceState{
@@ -462,7 +462,7 @@ func (e *Engine) race(ctx context.Context, cmd uint32, payload []byte, o Options
 
 	if o.Flags.Has(RetryEarly) && o.EarlyTimeout > 0 &&
 		ss.brk.State() == breaker.Closed &&
-		bud.utilization(e.cfg.GetRetryBudgetRatio()) < hedgeDisableThreshold {
+		bud.utilization(e.cfg.GetRetryBudgetRatio(), time.Now().Unix()) < hedgeDisableThreshold {
 		t := time.NewTimer(o.EarlyTimeout)
 		defer t.Stop()
 
@@ -483,6 +483,21 @@ func (e *Engine) race(ctx context.Context, cmd uint32, payload []byte, o Options
 			return st.onTimeout(ctx)
 		}
 	}
+}
+
+// callCtx returns the round's total-deadline context. A caller whose
+// own deadline is at or before the engine budget keeps its context
+// under a plain cancel — the effective deadline min(caller, budget)
+// is unchanged and no second runtime timer is created. The
+// cancel is load-bearing either way: it aborts losing attempts.
+func callCtx(ctx context.Context, budget time.Duration) (context.Context, context.CancelFunc) {
+	if budget > 0 {
+		if d, ok := ctx.Deadline(); ok && time.Until(d) <= budget {
+			return context.WithCancel(ctx)
+		}
+	}
+
+	return context.WithTimeout(ctx, budget)
 }
 
 // launch picks a server and starts one attempt.
@@ -509,8 +524,10 @@ func (st *raceState) hedge() {
 		return
 	}
 
+	nowSec := time.Now().Unix()
+
 	for i := 0; i < st.o.HedgeFanout && *st.tries < st.o.MaxTries+st.o.HedgeFanout; i++ {
-		if !st.bud.allowRetry(st.e.cfg.GetRetryBudgetRatio()) {
+		if !st.bud.allowRetry(st.e.cfg.GetRetryBudgetRatio(), nowSec) {
 			return
 		}
 
@@ -520,7 +537,7 @@ func (st *raceState) hedge() {
 
 		*st.tries++
 
-		st.bud.recordRetry()
+		st.bud.recordRetry(nowSec)
 		st.ss.retryEarly.Inc()
 		st.e.log.Warn("hedged request sent", ilog.Event("hedged"), ilog.MsgType(st.cmd))
 	}
@@ -598,12 +615,12 @@ func (st *raceState) onFailure(r attemptResult) (breaker.Outcome, []byte, bool, 
 	addr := serverAddr(r.srv)
 	lastErr := &Error{Class: r.out, Op: opCall, Server: addr, Err: r.err}
 
-	ok, deny := st.e.canTry(st.total, st.o, *st.tries, st.unsafe, st.ss.brk, st.bud)
+	ok, deny := st.e.canTry(st.total, st.o, *st.tries, st.unsafe, st.ss.brk, st.bud, time.Now().Unix())
 	if ok && st.e.sleepBackoff(st.total, *st.tries+1) {
 		if err := st.launch(); err == nil {
 			*st.tries++
 
-			st.bud.recordRetry()
+			st.bud.recordRetry(time.Now().Unix())
 			st.ss.retryRegular.Inc()
 			st.e.log.Warn("retrying after error", ilog.Event("retry"),
 				ilog.MsgType(st.cmd), slog.String("server", addr), slog.Any("err", r.err))
@@ -665,7 +682,7 @@ func serverAddr(srv *cluster.Server) string {
 // conditions (tries, deadline, Safe) leave deny nil because the last
 // attempt error already tells that story.
 func (e *Engine) canTry(total context.Context, o Options, tries int, unsafe bool,
-	brk breaker.Breaker, bud *budget) (ok bool, deny error) {
+	brk breaker.Breaker, bud *budget, nowSec int64) (ok bool, deny error) {
 	if tries >= o.MaxTries {
 		return false, nil
 	}
@@ -682,7 +699,7 @@ func (e *Engine) canTry(total context.Context, o Options, tries int, unsafe bool
 		return false, ErrBreakerOpen
 	}
 
-	if !bud.allowRetry(e.cfg.GetRetryBudgetRatio()) {
+	if !bud.allowRetry(e.cfg.GetRetryBudgetRatio(), nowSec) {
 		return false, ErrBudgetExhausted
 	}
 

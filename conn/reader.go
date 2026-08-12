@@ -29,7 +29,7 @@ func (c *Conn) readLoop() {
 			Pool:           c.pool,
 		}
 
-		pkt, err := wire.ReadPacket(c.nc, c.br, lim)
+		pkt, err := wire.ReadPacket(c.nc, c.br, lim, &c.readArm)
 		if err != nil {
 			c.close(readCloseReason(err), err)
 			return

@@ -68,7 +68,7 @@ func TestReadPacket(t *testing.T) {
 	go writePacket(client, Packet{Header: Header{Type: 7, Seq: 42}, Payload: []byte("hello")})
 
 	lim := Limits{IdleTimeout: time.Second, HeaderTimeout: time.Second, PayloadTimeout: time.Second, MaxPacketSize: 1 << 20, Pool: NopPool}
-	got, err := ReadPacket(server, bufio.NewReader(server), lim)
+	got, err := ReadPacket(server, bufio.NewReader(server), lim, &Armer{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,7 +89,7 @@ func TestReadPacketOversized(t *testing.T) {
 	}()
 
 	lim := Limits{IdleTimeout: time.Second, HeaderTimeout: time.Second, PayloadTimeout: time.Second, MaxPacketSize: 1 << 20, Pool: NopPool}
-	_, err := ReadPacket(server, bufio.NewReader(server), lim)
+	_, err := ReadPacket(server, bufio.NewReader(server), lim, &Armer{})
 	if !errors.Is(err, ErrOversized) {
 		t.Fatalf("want ErrOversized, got %v", err)
 	}
@@ -101,7 +101,7 @@ func TestReadPacketStageTimeouts(t *testing.T) {
 		defer client.Close()
 		defer server.Close()
 		lim := Limits{IdleTimeout: 20 * time.Millisecond, HeaderTimeout: time.Second, PayloadTimeout: time.Second, Pool: NopPool}
-		_, err := ReadPacket(server, bufio.NewReader(server), lim)
+		_, err := ReadPacket(server, bufio.NewReader(server), lim, &Armer{})
 		if !errors.Is(err, ErrIdleTimeout) {
 			t.Fatalf("want ErrIdleTimeout, got %v", err)
 		}
@@ -112,7 +112,7 @@ func TestReadPacketStageTimeouts(t *testing.T) {
 		defer server.Close()
 		go func() { _, _ = client.Write([]byte{0x01}) }() // one header byte, then silence
 		lim := Limits{IdleTimeout: time.Second, HeaderTimeout: 20 * time.Millisecond, PayloadTimeout: time.Second, Pool: NopPool}
-		_, err := ReadPacket(server, bufio.NewReader(server), lim)
+		_, err := ReadPacket(server, bufio.NewReader(server), lim, &Armer{})
 		if !errors.Is(err, ErrHeaderTimeout) {
 			t.Fatalf("want ErrHeaderTimeout, got %v", err)
 		}
@@ -127,7 +127,7 @@ func TestReadPacketStageTimeouts(t *testing.T) {
 			_, _ = client.Write(hdr[:]) // header only, payload never arrives
 		}()
 		lim := Limits{IdleTimeout: time.Second, HeaderTimeout: time.Second, PayloadTimeout: 20 * time.Millisecond, MaxPacketSize: 1 << 20, Pool: NopPool}
-		_, err := ReadPacket(server, bufio.NewReader(server), lim)
+		_, err := ReadPacket(server, bufio.NewReader(server), lim, &Armer{})
 		if !errors.Is(err, ErrPayloadTimeout) {
 			t.Fatalf("want ErrPayloadTimeout, got %v", err)
 		}
@@ -140,9 +140,67 @@ func TestReadPacketStageTimeouts(t *testing.T) {
 			client.Close()
 		}()
 		lim := Limits{IdleTimeout: time.Second, Pool: NopPool}
-		_, err := ReadPacket(server, bufio.NewReader(server), lim)
+		_, err := ReadPacket(server, bufio.NewReader(server), lim, &Armer{})
 		if !errors.Is(err, io.EOF) {
 			t.Fatalf("want EOF, got %v", err)
 		}
 	})
+}
+
+// TestReadPacketSurvivesStaleDeadline pins the watchdog behaviour of
+// the first-byte wait: a leftover armed deadline firing while the
+// connection is legitimately quiet (idle timeout disabled) must not
+// fail the read — the deadline is pushed away and the packet is still
+// delivered.
+func TestReadPacketSurvivesStaleDeadline(t *testing.T) {
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+
+	arm := &Armer{}
+	// Simulate a stale stage deadline: armed to fire almost instantly.
+	if err := arm.set(server, time.Now().Add(20*time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+
+	go func() {
+		time.Sleep(120 * time.Millisecond) // well past the stale deadline
+
+		var hdr [HeaderSize]byte
+		PutHeader(hdr[:], Header{Type: 7, Len: 2, Seq: 1})
+		_, _ = client.Write(append(hdr[:], 'h', 'i'))
+	}()
+
+	lim := Limits{HeaderTimeout: time.Second, PayloadTimeout: time.Second, MaxPacketSize: 1 << 20}
+
+	pkt, err := ReadPacket(server, bufio.NewReader(server), lim, arm)
+	if err != nil {
+		t.Fatalf("stale deadline must not fail the wait: %v", err)
+	}
+
+	if string(pkt.Payload) != "hi" {
+		t.Fatalf("payload = %q", pkt.Payload)
+	}
+}
+
+// TestReadPacketIdleStillFires pins that the watchdog does not weaken
+// idle enforcement: with an idle budget set, a quiet connection fails
+// with ErrIdleTimeout close to the budget.
+func TestReadPacketIdleStillFires(t *testing.T) {
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+
+	lim := Limits{IdleTimeout: 60 * time.Millisecond, HeaderTimeout: time.Second, PayloadTimeout: time.Second}
+
+	start := time.Now()
+
+	_, err := ReadPacket(server, bufio.NewReader(server), lim, &Armer{})
+	if !errors.Is(err, ErrIdleTimeout) {
+		t.Fatalf("err = %v, want ErrIdleTimeout", err)
+	}
+
+	if e := time.Since(start); e < 55*time.Millisecond || e > 500*time.Millisecond {
+		t.Fatalf("fired after %v, want near the 60ms budget", e)
+	}
 }

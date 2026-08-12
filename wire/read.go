@@ -28,25 +28,100 @@ type Limits struct {
 	Pool           Pool
 }
 
-// ReadPacket reads one packet from br, applying the three-stage read
-// deadlines on nc: idle while waiting for the first byte, then header,
-// then payload. The payload buffer is taken from
-// lim.Pool; the caller owns it. A clean peer close while waiting for a
-// packet returns io.EOF.
-func ReadPacket(nc net.Conn, br *bufio.Reader, lim Limits) (Packet, error) {
-	// Stage 1: wait for the first byte under the idle deadline.
-	if err := setDeadline(nc, lim.IdleTimeout); err != nil {
-		return Packet{}, err
+// Armer tracks the deadline currently armed on the connection so that
+// the staged read budgets are enforced with a bounded slack
+// instead of a SetReadDeadline system call per stage: a stalled header
+// or payload is detected within 1.5× its budget, an idle expiry within
+// its timeout (checked at watchdog granularity), and under steady
+// traffic the armed deadline is refreshed roughly once per half budget
+// instead of three times per packet.
+//
+// The Armer belongs to the connection's reader goroutine: no locking.
+type Armer struct {
+	armed time.Time
+}
+
+// maxIdleWake bounds the watchdog wake interval of the first-byte
+// wait: how often a quiet connection re-checks its idle budget (and,
+// with the idle timeout disabled, how often a leftover stage deadline
+// is pushed away).
+const maxIdleWake = time.Minute
+
+// armWait prepares the deadline for the first-byte wait against the
+// fixed idle target (zero = idle disabled). The armed deadline may be
+// earlier than the target — the watchdog loop in ReadPacket re-checks
+// the real elapsed time and continues — but never later, and never
+// more than maxIdleWake away.
+func (a *Armer) armWait(nc net.Conn, now, target time.Time) error {
+	if target.IsZero() {
+		// Disabled idle: an unset deadline blocks indefinitely, which
+		// is the contract; a leftover stage deadline stays armed and
+		// the watchdog handles its firing.
+		return nil
 	}
 
-	first, err := br.ReadByte()
+	if !a.armed.IsZero() && a.armed.After(now) && !a.armed.After(target) {
+		return nil
+	}
+
+	return a.set(nc, minTime(target, now.Add(maxIdleWake)))
+}
+
+// armStage guarantees a deadline within [now+budget, now+1.5×budget]
+// for a bounded stage, so only a genuinely exceeded budget can fire.
+// A zero budget disables the stage: any armed deadline is cleared so
+// it cannot cut a legitimately slow read.
+func (a *Armer) armStage(nc net.Conn, now time.Time, budget time.Duration) error {
+	if budget <= 0 {
+		if a.armed.IsZero() {
+			return nil
+		}
+
+		return a.set(nc, time.Time{})
+	}
+
+	desired := now.Add(budget)
+	if !a.armed.Before(desired) && !a.armed.After(desired.Add(budget/2)) {
+		return nil
+	}
+
+	return a.set(nc, desired.Add(budget/2))
+}
+
+func (a *Armer) set(nc net.Conn, t time.Time) error {
+	a.armed = t
+	return nc.SetReadDeadline(t)
+}
+
+func minTime(a, b time.Time) time.Time {
+	if a.Before(b) {
+		return a
+	}
+
+	return b
+}
+
+// ReadPacket reads one packet from br, enforcing the three-stage read
+// budgets on nc through arm: idle while waiting for the first byte,
+// then header, then payload (with the Armer's bounded slack).
+// The payload buffer is taken from lim.Pool; the caller owns it. A
+// clean peer close while waiting for a packet returns io.EOF.
+func ReadPacket(nc net.Conn, br *bufio.Reader, lim Limits, arm *Armer) (Packet, error) {
+	// Fast path first: a stage whose bytes already sit in the buffered
+	// reader cannot stall on the network, so its budget needs no
+	// deadline and no clock read at all. Under steady traffic a whole
+	// packet usually arrives in one segment and ReadPacket touches
+	// neither.
+	first, err := firstByte(nc, br, lim.IdleTimeout, arm)
 	if err != nil {
-		return Packet{}, stageErr(err, ErrIdleTimeout)
+		return Packet{}, err
 	}
 
-	// Stage 2: the remaining header bytes under the header deadline.
-	if err := setDeadline(nc, lim.HeaderTimeout); err != nil {
-		return Packet{}, err
+	// Stage 2: the remaining header bytes under the header budget.
+	if br.Buffered() < HeaderSize-1 {
+		if err := arm.armStage(nc, time.Now(), lim.HeaderTimeout); err != nil {
+			return Packet{}, err
+		}
 	}
 
 	var hdr [HeaderSize]byte
@@ -63,12 +138,14 @@ func ReadPacket(nc net.Conn, br *bufio.Reader, lim Limits) (Packet, error) {
 		return Packet{Header: h}, fmt.Errorf("%w: %d > %d", ErrOversized, h.Len, lim.MaxPacketSize)
 	}
 
-	// Stage 3: payload under the payload deadline.
+	// Stage 3: payload under the payload budget.
 	var payload []byte
 
 	if h.Len > 0 {
-		if err := setDeadline(nc, lim.PayloadTimeout); err != nil {
-			return Packet{}, err
+		if br.Buffered() < int(h.Len) {
+			if err := arm.armStage(nc, time.Now(), lim.PayloadTimeout); err != nil {
+				return Packet{}, err
+			}
 		}
 
 		pool := lim.Pool
@@ -86,12 +163,51 @@ func ReadPacket(nc net.Conn, br *bufio.Reader, lim Limits) (Packet, error) {
 	return Packet{Header: h, Payload: payload}, nil
 }
 
-func setDeadline(nc net.Conn, d time.Duration) error {
-	if d <= 0 {
-		return nc.SetReadDeadline(time.Time{})
+// firstByte is stage 1: wait for a packet's first byte under the idle
+// budget. Buffered input is served without touching deadline or
+// clock. Otherwise the armed deadline doubles as a watchdog: a firing
+// that precedes the idle target (a stale leftover from an earlier
+// stage, or the maxIdleWake granularity) re-arms and keeps waiting.
+func firstByte(nc net.Conn, br *bufio.Reader, idle time.Duration, arm *Armer) (byte, error) {
+	if br.Buffered() > 0 {
+		return br.ReadByte()
 	}
 
-	return nc.SetReadDeadline(time.Now().Add(d))
+	start := time.Now()
+
+	var target time.Time
+	if idle > 0 {
+		target = start.Add(idle)
+	}
+
+	for now := start; ; {
+		if err := arm.armWait(nc, now, target); err != nil {
+			return 0, err
+		}
+
+		b, err := br.ReadByte()
+		if err == nil {
+			return b, nil
+		}
+
+		var ne net.Error
+		if !errors.As(err, &ne) || !ne.Timeout() {
+			return 0, err
+		}
+
+		now = time.Now()
+		if !target.IsZero() && !now.Before(target) {
+			return 0, fmt.Errorf("%w: %w", ErrIdleTimeout, err)
+		}
+
+		if target.IsZero() {
+			// No idle budget: push the stale deadline away and keep
+			// waiting.
+			if err := arm.set(nc, now.Add(maxIdleWake)); err != nil {
+				return 0, err
+			}
+		}
+	}
 }
 
 // stageErr maps a deadline expiry to its stage sentinel; other errors

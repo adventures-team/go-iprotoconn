@@ -30,11 +30,12 @@ func newBudget(window time.Duration) *budget {
 	return &budget{slots: make([]budgetSlot, n), headSec: time.Now().Unix()}
 }
 
-// rotate advances the ring to the current second; must hold b.mu.
-func (b *budget) rotate() {
-	now := time.Now().Unix()
-
-	steps := now - b.headSec
+// rotate advances the ring to nowSec; must hold b.mu. The callers
+// supply the clock so that one read per engine entry serves every
+// budget operation of that call; the ring tolerates the
+// resulting sub-second staleness by design.
+func (b *budget) rotate(nowSec int64) {
+	steps := nowSec - b.headSec
 	if steps <= 0 {
 		return
 	}
@@ -48,28 +49,28 @@ func (b *budget) rotate() {
 		b.slots[b.head] = budgetSlot{}
 	}
 
-	b.headSec = now
+	b.headSec = nowSec
 }
 
-func (b *budget) recordOriginal() {
+func (b *budget) recordOriginal(nowSec int64) {
 	b.mu.Lock()
-	b.rotate()
+	b.rotate(nowSec)
 	b.slots[b.head].origs++
 	b.mu.Unlock()
 }
 
-func (b *budget) recordRetry() {
+func (b *budget) recordRetry(nowSec int64) {
 	b.mu.Lock()
-	b.rotate()
+	b.rotate(nowSec)
 	b.slots[b.head].retries++
 	b.mu.Unlock()
 }
 
-func (b *budget) totals() (origs, retries int) {
+func (b *budget) totals(nowSec int64) (origs, retries int) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	b.rotate()
+	b.rotate(nowSec)
 
 	for _, s := range b.slots {
 		origs += s.origs
@@ -80,23 +81,23 @@ func (b *budget) totals() (origs, retries int) {
 }
 
 // allowRetry reports whether one more retry fits the budget.
-func (b *budget) allowRetry(ratio float64) bool {
+func (b *budget) allowRetry(ratio float64, nowSec int64) bool {
 	if ratio <= 0 {
 		ratio = 0.5
 	}
 
-	o, r := b.totals()
+	o, r := b.totals(nowSec)
 
 	return float64(r+1) <= ratio*float64(o)+1
 }
 
 // utilization returns retries relative to the allowance (0.0–1.0+).
-func (b *budget) utilization(ratio float64) float64 {
+func (b *budget) utilization(ratio float64, nowSec int64) float64 {
 	if ratio <= 0 {
 		ratio = 0.5
 	}
 
-	o, r := b.totals()
+	o, r := b.totals(nowSec)
 	allowance := ratio*float64(o) + 1
 
 	return float64(r) / allowance

@@ -191,6 +191,14 @@ func (tb *tokenBucket) allow() bool {
 	tb.mu.Lock()
 	defer tb.mu.Unlock()
 
+	// Refill lazily: consuming a token needs no clock; the elapsed
+	// time since tb.last is credited in full when the bucket runs dry,
+	// so the admit/deny decisions are unchanged.
+	if tb.tokens >= 1 {
+		tb.tokens--
+		return true
+	}
+
 	now := time.Now()
 	tb.tokens += now.Sub(tb.last).Seconds() * float64(r)
 

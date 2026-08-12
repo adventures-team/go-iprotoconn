@@ -75,22 +75,22 @@ func TestSoftDelay(t *testing.T) {
 func TestBudget(t *testing.T) {
 	b := newBudget(10 * time.Second)
 	// Floor: one retry allowed even with a single original.
-	b.recordOriginal()
-	if !b.allowRetry(0.5) {
+	b.recordOriginal(time.Now().Unix())
+	if !b.allowRetry(0.5, time.Now().Unix()) {
 		t.Fatal("first retry must be allowed (floor)")
 	}
-	b.recordRetry()
+	b.recordRetry(time.Now().Unix())
 	// 1 original, 1 retry: next would exceed 0.5×1+1 = 1.5.
-	if b.allowRetry(0.5) {
+	if b.allowRetry(0.5, time.Now().Unix()) {
 		t.Fatal("second retry must be denied")
 	}
 	for range 10 {
-		b.recordOriginal()
+		b.recordOriginal(time.Now().Unix())
 	}
-	if !b.allowRetry(0.5) {
+	if !b.allowRetry(0.5, time.Now().Unix()) {
 		t.Fatal("retry must be allowed after more originals")
 	}
-	if u := b.utilization(0.5); u <= 0 || u > 1 {
+	if u := b.utilization(0.5, time.Now().Unix()); u <= 0 || u > 1 {
 		t.Fatalf("utilization = %v", u)
 	}
 }

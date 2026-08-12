@@ -8,6 +8,7 @@ import (
 	"net"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestMuxRegistration(t *testing.T) {
@@ -179,4 +180,33 @@ func BenchmarkMuxServesFrozenParallel(b *testing.B) {
 			m.Serves(1)
 		}
 	})
+}
+
+// TestTokenBucketLazyRefill pins the lazy-refill clock discipline: a full
+// bucket serves its burst without reading the clock, denies when dry,
+// and credits the elapsed time in full on the next call.
+func TestTokenBucketLazyRefill(t *testing.T) {
+	tb := newTokenBucket(func() int { return 100 }, func() int { return 3 })
+
+	for i := range 3 {
+		if !tb.allow() {
+			t.Fatalf("burst token %d denied", i)
+		}
+	}
+
+	if tb.allow() {
+		t.Fatal("dry bucket must deny")
+	}
+
+	time.Sleep(50 * time.Millisecond) // 100/s × 50ms = ~5 tokens, capped at 3
+
+	for i := range 3 {
+		if !tb.allow() {
+			t.Fatalf("refilled token %d denied", i)
+		}
+	}
+
+	if tb.allow() {
+		t.Fatal("bucket must cap at burst")
+	}
 }

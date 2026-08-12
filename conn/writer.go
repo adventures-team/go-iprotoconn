@@ -53,9 +53,10 @@ func (c *Conn) writeLoop() {
 	defer safe.Recover(c.log, "conn writer", func(r any) { c.close("panic", safe.Err(r)) })
 
 	var (
-		hdrs [][wire.HeaderSize]byte
-		bufs net.Buffers
-		pay  []wire.Packet
+		hdrs   [][wire.HeaderSize]byte
+		bufs   net.Buffers
+		pay    []wire.Packet
+		wArmed time.Time // armed write deadline (bounded-slack re-arming)
 	)
 
 	for {
@@ -100,7 +101,20 @@ func (c *Conn) writeLoop() {
 			}
 		}
 
-		_ = c.nc.SetWriteDeadline(time.Now().Add(c.cfg.GetWriteTimeout()))
+		// Re-arm the write deadline only when it has drifted below the
+		// batch's full budget: a blocked write is detected within
+		// [budget, 1.5×budget], and steady traffic touches the socket
+		// deadline once per half budget instead of once per batch.
+		if budget := c.cfg.GetWriteTimeout(); budget > 0 {
+			if now := time.Now(); wArmed.Before(now.Add(budget)) {
+				wArmed = now.Add(budget + budget/2)
+				_ = c.nc.SetWriteDeadline(wArmed)
+			}
+		} else if !wArmed.IsZero() {
+			wArmed = time.Time{}
+			_ = c.nc.SetWriteDeadline(wArmed)
+		}
+
 		n, err := bufs.WriteTo(c.nc)
 		c.met.packetsOut.Add(uint64(len(pay)))
 		c.met.bytesOut.Add(uint64(n))

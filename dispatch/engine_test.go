@@ -524,33 +524,33 @@ func TestCanTryDenialReasons(t *testing.T) {
 	ctx := context.Background()
 
 	bud := newBudget(10 * time.Second)
-	bud.recordOriginal()
+	bud.recordOriginal(time.Now().Unix())
 
 	bcfg := brkCfg{threshold: 0.5, window: 2, open: time.Minute}
 	brk := breaker.NewShardBreaker(bcfg)
 
-	if ok, deny := e.canTry(ctx, o, 1, false, brk, bud); !ok || deny != nil {
+	if ok, deny := e.canTry(ctx, o, 1, false, brk, bud, time.Now().Unix()); !ok || deny != nil {
 		t.Fatalf("healthy state: (%v, %v), want (true, nil)", ok, deny)
 	}
 
-	if ok, deny := e.canTry(ctx, o, 3, false, brk, bud); ok || deny != nil {
+	if ok, deny := e.canTry(ctx, o, 3, false, brk, bud, time.Now().Unix()); ok || deny != nil {
 		t.Fatalf("tries exhausted: (%v, %v), want (false, nil)", ok, deny)
 	}
 
 	expired, cancel := context.WithCancel(ctx)
 	cancel()
 
-	if ok, deny := e.canTry(expired, o, 1, false, brk, bud); ok || deny != nil {
+	if ok, deny := e.canTry(expired, o, 1, false, brk, bud, time.Now().Unix()); ok || deny != nil {
 		t.Fatalf("deadline expired: (%v, %v), want (false, nil)", ok, deny)
 	}
 
-	if ok, deny := e.canTry(ctx, o, 1, true, brk, bud); ok || deny != nil {
+	if ok, deny := e.canTry(ctx, o, 1, true, brk, bud, time.Now().Unix()); ok || deny != nil {
 		t.Fatalf("unsafe with RetrySafe: (%v, %v), want (false, nil)", ok, deny)
 	}
 
-	bud.recordRetry() // 1 retry against 1 original exceeds ratio 0.5
+	bud.recordRetry(time.Now().Unix()) // 1 retry against 1 original exceeds ratio 0.5
 
-	if ok, deny := e.canTry(ctx, o, 1, false, brk, bud); ok || !errors.Is(deny, ErrBudgetExhausted) {
+	if ok, deny := e.canTry(ctx, o, 1, false, brk, bud, time.Now().Unix()); ok || !errors.Is(deny, ErrBudgetExhausted) {
 		t.Fatalf("budget exhausted: (%v, %v), want (false, ErrBudgetExhausted)", ok, deny)
 	}
 
@@ -561,7 +561,7 @@ func TestCanTryDenialReasons(t *testing.T) {
 		t.Fatal("test setup: breaker should be open")
 	}
 
-	if ok, deny := e.canTry(ctx, o, 1, false, brk, bud); ok || !errors.Is(deny, ErrBreakerOpen) {
+	if ok, deny := e.canTry(ctx, o, 1, false, brk, bud, time.Now().Unix()); ok || !errors.Is(deny, ErrBreakerOpen) {
 		t.Fatalf("breaker open: (%v, %v), want (false, ErrBreakerOpen)", ok, deny)
 	}
 }
@@ -916,5 +916,74 @@ func BenchmarkEngineDo(b *testing.B) {
 		}
 
 		e.pool.Put(out)
+	}
+}
+
+// BenchmarkEngineDoParallel is the throughput view of Do.
+func BenchmarkEngineDoParallel(b *testing.B) {
+	rsp := startResponder(b, echoFn)
+	e := newTestEngine(b, engCfg{timeout: 2 * time.Second}, brkCfg{}, [][]string{{rsp.addr()}})
+	ctx := context.Background()
+	payload := []byte("benchmark")
+
+	b.ReportAllocs()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			out, err := e.Do(ctx, 7, payload, Options{})
+			if err != nil {
+				b.Error(err) // Fatal is not for RunParallel goroutines
+				return
+			}
+
+			e.pool.Put(out)
+		}
+	})
+}
+
+// TestCallCtx pins the per-call timer diet: a caller deadline at or before
+// the engine budget is reused (no nested timer, same effective
+// deadline); a later or absent caller deadline gets the budget timer.
+func TestCallCtx(t *testing.T) {
+	base := context.Background()
+
+	ctx, cancel := callCtx(base, 100*time.Millisecond)
+	defer cancel()
+
+	if d, ok := ctx.Deadline(); !ok || time.Until(d) > 101*time.Millisecond {
+		t.Fatalf("no caller deadline: want budget deadline, got %v %v", d, ok)
+	}
+
+	soon, cancelSoon := context.WithTimeout(base, 30*time.Millisecond)
+	defer cancelSoon()
+
+	ctx2, cancel2 := callCtx(soon, 100*time.Millisecond)
+	defer cancel2()
+
+	d2, ok := ctx2.Deadline()
+	dSoon, _ := soon.Deadline()
+
+	if !ok || !d2.Equal(dSoon) {
+		t.Fatalf("sooner caller deadline must be reused: got %v, want %v", d2, dSoon)
+	}
+
+	// The reused context must still be independently cancellable.
+	cancel2()
+
+	if ctx2.Err() == nil {
+		t.Fatal("cancel must abort the reused context")
+	}
+
+	if soon.Err() != nil {
+		t.Fatal("cancelling the call context must not cancel the caller")
+	}
+
+	late, cancelLate := context.WithTimeout(base, time.Hour)
+	defer cancelLate()
+
+	ctx3, cancel3 := callCtx(late, 50*time.Millisecond)
+	defer cancel3()
+
+	if d3, ok := ctx3.Deadline(); !ok || time.Until(d3) > 51*time.Millisecond {
+		t.Fatalf("later caller deadline: want budget deadline, got %v %v", d3, ok)
 	}
 }

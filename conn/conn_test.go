@@ -694,3 +694,24 @@ func BenchmarkInvoke(b *testing.B) {
 		client.pool.Put(resp)
 	}
 }
+
+// BenchmarkInvokeParallel is the throughput view: concurrent callers
+// share the writer batch and the reader drain.
+func BenchmarkInvokeParallel(b *testing.B) {
+	client, _ := pair(b, defaultTestCfg(), defaultTestCfg(), inboundFunc(echo))
+	ctx := context.Background()
+	payload := []byte("benchmark")
+
+	b.ReportAllocs()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			resp, err := client.Invoke(ctx, 7, payload)
+			if err != nil {
+				b.Error(err) // Fatal is not for RunParallel goroutines
+				return
+			}
+
+			client.pool.Put(resp)
+		}
+	})
+}

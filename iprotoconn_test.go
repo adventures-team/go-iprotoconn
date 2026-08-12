@@ -156,7 +156,11 @@ func quiet() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)
 
 func startServer(t testing.TB, mux *Mux) string {
 	t.Helper()
-	src := fakeSource{}
+	return startServerCfg(t, mux, fakeSource{})
+}
+
+func startServerCfg(t testing.TB, mux *Mux, src fakeSource) string {
+	t.Helper()
 	srv, err := NewServer(context.Background(), src, mux, WithLogger(quiet()))
 	if err != nil {
 		t.Fatal(err)
