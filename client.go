@@ -105,7 +105,7 @@ func NewClient(ctx context.Context, cfg ConfigSource, opts ...ClientOption) (*Cl
 	ch := tp.Watch(wctx)
 	if ch == nil {
 		// No Subscribe* capability: hot reconnect omitted.
-		logger.Warn("config source is not subscribable: hot reconnect disabled; " +
+		logger.WarnContext(ctx, "config source is not subscribable: hot reconnect disabled; "+
 			"restart the application to use new server endpoints")
 		close(c.watchDone)
 	} else {
@@ -114,7 +114,7 @@ func NewClient(ctx context.Context, cfg ConfigSource, opts ...ClientOption) (*Cl
 			defer safe.Recover(logger, "topology watcher", nil)
 
 			for top := range ch {
-				logger.Warn("applying new topology", slog.Int("shards", len(top.Shards)))
+				logger.WarnContext(wctx, "applying new topology", slog.Int("shards", len(top.Shards)))
 				// A panicking Apply (foreign metrics registry, dialer)
 				// skips this update but keeps the watcher alive.
 				safe.Call(logger, "topology apply", func() { c.cl.Apply(top) })
@@ -401,7 +401,7 @@ func (ci *clientInbound) HandlePacket(ctx context.Context, p wire.Packet, po con
 		return
 	}
 
-	ci.log.Error("unmatched inbound packet discarded (no handler attached)",
+	ci.log.ErrorContext(ctx, "unmatched inbound packet discarded (no handler attached)",
 		ilog.Event("unmatched"), ilog.MsgType(p.Type))
 }
 

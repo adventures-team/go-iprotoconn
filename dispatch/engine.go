@@ -316,7 +316,7 @@ func (e *Engine) Notify(ctx context.Context, cmd uint32, payload []byte, o Optio
 		// One free replay: nothing reached the wire, and the
 		// demand dial below reconnects to the same server.
 		e.replayMetric(srv.Addr()).Inc()
-		e.log.Debug("replaying never-sent notification",
+		e.log.DebugContext(ctx, "replaying never-sent notification",
 			ilog.MsgType(cmd), slog.String("server", srv.Addr()))
 
 		if cn, err = srv.Conn(ctx); err == nil {
@@ -385,7 +385,7 @@ func (e *Engine) Do(ctx context.Context, cmd uint32, payload []byte, o Options) 
 			ss.retrySoft.Inc()
 
 			delay := softDelay(e.cfg, softK, o.MaxTries)
-			e.log.Warn("soft retry scheduled", ilog.Event("soft_retry"),
+			e.log.WarnContext(ctx, "soft retry scheduled", ilog.Event("soft_retry"),
 				ilog.MsgType(cmd), slog.Duration("delay", delay))
 
 			select {
@@ -539,7 +539,7 @@ func (st *raceState) hedge() {
 
 		st.bud.recordRetry(nowSec)
 		st.ss.retryEarly.Inc()
-		st.e.log.Warn("hedged request sent", ilog.Event("hedged"), ilog.MsgType(st.cmd))
+		st.e.log.WarnContext(st.total, "hedged request sent", ilog.Event("hedged"), ilog.MsgType(st.cmd))
 	}
 }
 
@@ -555,7 +555,7 @@ func (st *raceState) tryReplay(r attemptResult) bool {
 	st.replayed = true
 	st.outstanding++
 	st.e.replayMetric(r.srv.Addr()).Inc()
-	st.e.log.Debug("replaying never-sent request",
+	st.e.log.DebugContext(st.total, "replaying never-sent request",
 		ilog.MsgType(st.cmd), slog.String("server", r.srv.Addr()))
 
 	go st.e.attempt(st.total, st.cmd, st.payload, st.o, r.srv, st.results)
@@ -622,7 +622,7 @@ func (st *raceState) onFailure(r attemptResult) (breaker.Outcome, []byte, bool, 
 
 			st.bud.recordRetry(time.Now().Unix())
 			st.ss.retryRegular.Inc()
-			st.e.log.Warn("retrying after error", ilog.Event("retry"),
+			st.e.log.WarnContext(st.total, "retrying after error", ilog.Event("retry"),
 				ilog.MsgType(st.cmd), slog.String("server", addr), slog.Any("err", r.err))
 
 			return 0, nil, false, nil

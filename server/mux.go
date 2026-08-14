@@ -146,7 +146,7 @@ func (m *Mux) ServeIProto(ctx context.Context, req *Incoming, w ResponseWriter) 
 			log = ilog.DefaultThrottled()
 		}
 
-		log.Error("no handler registered for message type",
+		log.ErrorContext(ctx, "no handler registered for message type",
 			ilog.Event("unhandled_type"), ilog.MsgType(req.Type))
 
 		return
@@ -178,7 +178,7 @@ func (r *recoverHandler) ServeIProto(ctx context.Context, req *Incoming, w Respo
 				log = ilog.DefaultThrottled()
 			}
 
-			log.Error("handler panic recovered",
+			log.ErrorContext(ctx, "handler panic recovered",
 				ilog.Event("handler_panic"), ilog.MsgType(req.Type), slog.Any("panic", p))
 		}
 	}()

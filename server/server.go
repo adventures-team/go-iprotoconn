@@ -156,7 +156,7 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) (err error) {
 				return nil
 			}
 
-			s.o.Logger.Warn("accept error", slog.Any("err", err))
+			s.o.Logger.WarnContext(ctx, "accept error", slog.Any("err", err))
 
 			select {
 			case <-time.After(backoff):
@@ -175,7 +175,7 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) (err error) {
 
 		if maxConns := s.cfg.GetMaxConnections(); maxConns > 0 && s.active.Load() >= int64(maxConns) {
 			rejected.Inc()
-			s.o.Logger.Error("connection rejected: MaxConnections reached",
+			s.o.Logger.ErrorContext(ctx, "connection rejected: MaxConnections reached",
 				ilog.Event("conn_rejected"), ilog.Server(nc.RemoteAddr().String()))
 			_ = nc.Close()
 
