@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/adventures-team/go-iprotoconn/conn"
+	"github.com/adventures-team/go-iprotoconn/ilog"
 	"github.com/adventures-team/go-iprotoconn/internal/safe"
 	"github.com/adventures-team/go-iprotoconn/metrics"
 )
@@ -341,26 +342,32 @@ func (s *Server) watchClose(cn *conn.Conn) {
 
 		refs := s.refs
 		preDial := s.deps.Config == nil || s.deps.Config.GetPreDial()
+		eager := s.deps.Config != nil && s.deps.Config.GetEagerDial()
 
-		start := refs > 0 && preDial && !s.redialing
+		start := refs > 0 && (preDial || eager) && !s.redialing
 		if start {
 			s.redialing = true
 		}
 		s.mu.Unlock()
 
 		if start {
-			go s.redialLoop()
+			go s.redialLoop(false)
 		}
 	}()
 }
 
-// redialLoop retries in the background with exponential backoff. When
-// the redial timeout expires (and redial-forever is off) only the
-// background routine stops: demand dials keep working.
+// redialLoop retries in the background with exponential backoff.
+// immediate skips the first sleep — the eager kick wants
+// NewClient-to-connected latency of one connect attempt. When the
+// redial timeout expires (and
+// redial-forever is off) only the background routine stops: demand
+// dials keep working. An eager server (/eager-dial, re-read each
+// iteration) never expires the loop; releasing the last reference
+// remains its only terminator.
 // A panic (foreign Dialer, config source) stops this background routine
 // only — deliberately not restarted, to avoid a panic loop — and demand
 // dials still reconnect the server on the next routed message.
-func (s *Server) redialLoop() {
+func (s *Server) redialLoop(immediate bool) {
 	defer func() {
 		s.mu.Lock()
 		s.redialing = false
@@ -396,7 +403,12 @@ func (s *Server) redialLoop() {
 	}
 
 	for {
-		time.Sleep(iv)
+		if immediate {
+			immediate = false
+		} else {
+			time.Sleep(iv)
+		}
+
 		s.mu.Lock()
 		gone := s.refs == 0
 		s.mu.Unlock()
@@ -406,7 +418,13 @@ func (s *Server) redialLoop() {
 		}
 
 		if _, err := s.Conn(context.Background()); err == nil {
-			return
+			if s.exitAfterSuccess() {
+				return
+			}
+			// The connection dropped inside the flag-clear window:
+			// watchClose saw redialing still up and skipped starting a
+			// loop, so this loop remains the sole maintainer.
+			continue
 		}
 
 		if next := time.Duration(float64(iv) * mult); next < maxIv {
@@ -415,8 +433,55 @@ func (s *Server) redialLoop() {
 			iv = maxIv
 		}
 
-		if !forever && time.Now().After(deadline) {
+		if !forever && time.Now().After(deadline) &&
+			(cfg == nil || !cfg.GetEagerDial()) {
 			return
 		}
 	}
+}
+
+// exitAfterSuccess clears the redialing flag and verifies, in the same
+// critical section, that the freshly dialed connection is still
+// installed. A drop between the dial and the clear is observed by
+// watchClose while the flag is up — it starts no loop — so when
+// redial-after-drop is wanted the flag stays up and the caller keeps
+// maintaining; a push-only eager client has no demand dial to recover
+// with otherwise.
+func (s *Server) exitAfterSuccess() bool {
+	cfg := s.deps.Config
+	wantRedial := cfg == nil || cfg.GetPreDial() || cfg.GetEagerDial()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.cn == nil && s.refs > 0 && wantRedial {
+		return false
+	}
+
+	s.redialing = false
+
+	return true
+}
+
+// ensureConnected starts background connection maintenance for an
+// eager server: one immediate connect attempt, then the standard
+// redial loop. A server that is released, connected, mid-dial, or
+// already maintained is left alone, so topology re-applies are
+// idempotent. Never dials on the caller's goroutine.
+func (s *Server) ensureConnected() {
+	s.mu.Lock()
+
+	skip := s.refs == 0 || s.cn != nil || s.dialing != nil || s.redialing
+	if !skip {
+		s.redialing = true
+	}
+	s.mu.Unlock()
+
+	if skip {
+		return
+	}
+
+	s.deps.Logger.Debug("eager dial", ilog.Event("eager_dial"), ilog.Server(s.addr))
+
+	go s.redialLoop(true)
 }

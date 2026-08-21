@@ -86,6 +86,12 @@ func TestDefaults(t *testing.T) {
 	if !kc.GetMasterFallback() {
 		t.Fatal("master fallback must default to enabled")
 	}
+	if kc.GetEagerDial() {
+		t.Fatal("eager dial must default to off")
+	}
+	if !ForCluster(fakeSource{"/eager-dial": "true"}).GetEagerDial() {
+		t.Fatal("/eager-dial not read")
+	}
 	bc := ForBreaker(src)
 	if bc.GetBreakerWindow() != 20 {
 		t.Fatal("breaker window default")

@@ -223,6 +223,12 @@ iprotoconn.MustHandleNotify(events, func(ctx context.Context, ev *Event) { ... }
 if err := client.Handle(events); err != nil { /* handle */ }
 ```
 
+A client that **only receives** — attaches a mux and never calls —
+must set `/eager-dial = true`: connections are demand-dialed by
+outbound messages, so a push-only client would otherwise never
+connect. Attach `Handle` immediately after `NewClient`; pushes that
+arrive before a mux is attached are discarded (logged as unmatched).
+
 Message types an endpoint *serves* are disjoint from the types it
 *sends* (there is no request/response flag on the wire): sending a
 locally-handled type fails with `ErrTypeHandledLocally`.
@@ -268,6 +274,7 @@ Every parameter has a default; the most frequently tuned:
 | `/idle-timeout`           | 150s    | Close quiet connections (0 disables)     |
 | `/ping-interval`          | 60s     | Keepalive probes (±10% jitter)           |
 | `/master-fallback`        | true    | Replica preference falls back to masters |
+| `/eager-dial`             | false   | Maintain connections to topology servers; required for push-only clients |
 | `/strict-unmarshal`       | false   | Fail calls on non-empty unmarshal tails  |
 | `/breaker-open-duration`  | 30s     | Circuit breaker cooldown                 |
 | `/listen` (server)        | —       | Listen address (`host:port` or socket path) |
@@ -366,6 +373,15 @@ routed to it (connect timeout 200 ms; concurrent callers share the dial
 and wait up to 1 s). There is exactly one connection per server; all
 requests multiplex over it, correlated by sequence numbers.
 
+With **`/eager-dial = true`** the client instead maintains a connection
+to every server referenced by the live topology: dialing starts in the
+background as soon as a server enters the topology (from `NewClient`
+onward), and after a drop the redial never gives up while the server
+stays in the topology. Routing, selection, freezing and demand dialing
+are unchanged — the key only moves *when* connections come up. It is
+required for **push-only clients** (attach a mux, never send), which
+otherwise never connect at all.
+
 While established, both peers exchange **keepalive pings** every 60 s
 (±10% jitter). Any received ping acknowledges an outstanding one; if no
 ping arrives within twice the interval, the connection is declared dead
@@ -382,9 +398,9 @@ ignored by default — shutdown is triggered by process signals. A
 non-graceful close rejects all pending requests with `ErrConnClosed`.
 
 When a connection drops unexpectedly, a **background redial** starts:
-10 ms initial delay, doubling to a 5 s cap, for up to one hour. After
-the redial gives up, the server is still dialed on demand by the next
-routed message. All of this feeds the freeze/selection machinery above,
+10 ms initial delay, doubling to a 5 s cap, for up to one hour (without
+a deadline under `/eager-dial`). After the redial gives up, the server
+is still dialed on demand by the next routed message. All of this feeds the freeze/selection machinery above,
 so callers keep getting the healthiest available server.
 
 While an endpoint is dialing (or backing off), callers by default wait

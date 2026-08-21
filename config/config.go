@@ -108,6 +108,7 @@ const (
 	DefaultRedialTimeout           = time.Hour
 	DefaultRedialForever           = false
 	DefaultPreDial                 = true
+	DefaultEagerDial               = false
 	DefaultFailOnCutoff            = false
 
 	DefaultLogLevel              = "warning"
@@ -217,6 +218,15 @@ func (c clusterConfig) GetRedialForever() bool {
 	return c.src.GetBool("/redial-forever", DefaultRedialForever)
 }
 func (c clusterConfig) GetPreDial() bool { return c.src.GetBool("/pre-dial", DefaultPreDial) }
+
+// GetEagerDial reports /eager-dial: maintain a connection to every
+// server referenced by the live topology, dialing in the background
+// from apply time and redialing without a deadline after drops.
+// Push-only clients (Handle without any call) need it; default-off
+// keeps first dials on demand.
+func (c clusterConfig) GetEagerDial() bool {
+	return c.src.GetBool("/eager-dial", DefaultEagerDial)
+}
 
 // ForDispatch maps a Source onto dispatch.Config.
 func ForDispatch(src Source) dispatch.Config { return dispatchConfig{src} }

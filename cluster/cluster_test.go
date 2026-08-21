@@ -20,6 +20,7 @@ func (testClusterCfg) GetMaxRedialInterval() time.Duration      { return 100 * t
 func (testClusterCfg) GetRedialTimeout() time.Duration          { return time.Second }
 func (testClusterCfg) GetRedialForever() bool                   { return false }
 func (testClusterCfg) GetPreDial() bool                         { return false }
+func (testClusterCfg) GetEagerDial() bool                       { return false }
 
 // connCfgStub satisfies conn.Config for dial paths (not exercised here).
 type connCfgStub struct{}

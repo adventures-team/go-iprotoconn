@@ -147,6 +147,7 @@ func (clusCfg) GetMaxRedialInterval() time.Duration     { return 50 * time.Milli
 func (clusCfg) GetRedialTimeout() time.Duration         { return time.Second }
 func (clusCfg) GetRedialForever() bool                  { return false }
 func (clusCfg) GetPreDial() bool                        { return false }
+func (clusCfg) GetEagerDial() bool                      { return false }
 
 type cnCfg struct{}
 

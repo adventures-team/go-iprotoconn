@@ -56,6 +56,7 @@ type Config interface {
 	GetRedialTimeout() time.Duration
 	GetRedialForever() bool
 	GetPreDial() bool
+	GetEagerDial() bool
 }
 
 // Deps is everything a cluster wires into its connections.

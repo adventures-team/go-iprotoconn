@@ -33,6 +33,17 @@ func (c *Cluster) Apply(top Topology) {
 	c.mu.Unlock()
 	c.hasReplicas.Store(replicas)
 
+	if c.deps.Config != nil && c.deps.Config.GetEagerDial() {
+		// Eager mode: every server referenced by the new layout gets
+		// background connection maintenance; the kick never dials on
+		// this goroutine (the initial Apply runs inside NewClient) and
+		// no-ops on servers already connected or maintained.
+		for _, sh := range newShards {
+			kickGroups(sh.masters)
+			kickGroups(sh.replicas)
+		}
+	}
+
 	for _, sh := range oldShards {
 		releaseGroups(sh.masters)
 		releaseGroups(sh.replicas)
@@ -62,6 +73,14 @@ func (c *Cluster) buildGroups(addrGroups [][]string) []*group {
 	}
 
 	return groups
+}
+
+func kickGroups(groups []*group) {
+	for _, g := range groups {
+		for _, srv := range g.snapshot() {
+			srv.ensureConnected()
+		}
+	}
 }
 
 func releaseGroups(groups []*group) {

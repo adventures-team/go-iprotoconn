@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"github.com/adventures-team/go-iprotoconn/breaker"
+	"github.com/adventures-team/go-iprotoconn/config"
+	"github.com/adventures-team/go-iprotoconn/conn"
 
 	"github.com/adventures-team/go-iprotoconn/metrics"
 	"github.com/adventures-team/go-iprotoconn/server"
@@ -740,4 +742,87 @@ func TestClusterState(t *testing.T) {
 	if r := dead.ClusterState()[0]; r.State != StateNotConnected || !r.Frozen {
 		t.Fatalf("dead endpoint row = %+v, want not_connected and frozen", r)
 	}
+}
+
+// TestE2EEagerDialPushOnly is the flow that is impossible without
+// /eager-dial: a client that only attaches a mux — no calls — is
+// connected shortly after NewClient, receives server pushes
+// (a notification and a peer-initiated call), and keeps receiving
+// after the connection is dropped and eagerly re-established.
+func TestE2EEagerDialPushOnly(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	accepted := make(chan net.Conn, 4)
+	go func() {
+		for {
+			nc, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			accepted <- nc
+		}
+	}()
+
+	events := make(chan uint32, 4)
+	clientMux := NewMux()
+	MustHandleNotify(clientMux, func(_ context.Context, ev *Event) { events <- ev.Kind })
+	MustHandle(clientMux, func(_ context.Context, req *EchoReq) *EchoResp {
+		return &EchoResp{ID: req.ID + 1}
+	})
+
+	client := mkClient(t, fakeSource{"/masters": ln.Addr().String(), "/eager-dial": "true"})
+	if err := client.Handle(clientMux); err != nil {
+		t.Fatal(err)
+	}
+
+	// The connection appears without a single outbound message.
+	acceptOne := func(what string) *conn.Conn {
+		t.Helper()
+		select {
+		case nc := <-accepted:
+			return conn.New(nc, conn.Options{Config: config.ForConn(fakeSource{}), Logger: quiet()})
+		case <-time.After(5 * time.Second):
+			t.Fatal("no connection: " + what)
+			return nil
+		}
+	}
+	push := func(cn *conn.Conn, kind uint32) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		// Unprompted notification (seq 0) served by the client's mux.
+		if err := cn.Notify(ctx, 0x21, binary.LittleEndian.AppendUint32(nil, kind)); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case k := <-events:
+			if k != kind {
+				t.Fatalf("event kind = %d, want %d", k, kind)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("push notification not received")
+		}
+
+		// Peer-initiated call: the client handler answers ID+1.
+		resp, err := cn.Invoke(ctx, 0x11, binary.LittleEndian.AppendUint32(nil, 7))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := binary.LittleEndian.Uint32(resp); got != 8 {
+			t.Fatalf("reverse call response = %d, want 8", got)
+		}
+	}
+
+	cn := acceptOne("eager dial after NewClient")
+	push(cn, 42)
+
+	// Drop the server side: the eager redial reconnects and pushes
+	// keep working over the fresh connection.
+	cn.Drop(errors.New("test: server restart"))
+	push(acceptOne("eager redial after drop"), 43)
 }

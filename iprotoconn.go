@@ -11,7 +11,10 @@
 // typed handlers registered on a Mux with compile-time checking.
 // Messaging is symmetric: servers push notifications or issue calls to
 // connected clients through retainable Peer handles, and clients
-// receive them by attaching their own Mux via [Client.Handle].
+// receive them by attaching their own Mux via [Client.Handle]. A
+// client that only receives sets /eager-dial to maintain its
+// connections without sending (connections are otherwise dialed on
+// demand by the first outbound message).
 //
 // # Protocol
 //
