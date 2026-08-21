@@ -37,6 +37,7 @@ func (connCfgStub) GetWriteTimeout() time.Duration       { return time.Second }
 func (connCfgStub) GetMaxInFlight() int                  { return 100 }
 func (connCfgStub) GetShutdownTimeout() time.Duration    { return 100 * time.Millisecond }
 func (connCfgStub) GetNetworkShutdownEnabled() bool      { return false }
+func (connCfgStub) GetCancelsEnabled() bool              { return true }
 func (connCfgStub) GetConnectTimeout() time.Duration     { return 50 * time.Millisecond }
 
 const replicaAddr = "test-r:1"

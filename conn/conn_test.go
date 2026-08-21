@@ -17,6 +17,7 @@ type testCfg struct {
 	idle, header, payload, write, shutdown, ping  time.Duration
 	maxPacket, queue, wbuf, maxInFlight, pingRate int
 	netShutdown                                   bool
+	noCancels                                     bool
 }
 
 func defaultTestCfg() *testCfg {
@@ -39,6 +40,7 @@ func (c *testCfg) GetWriteTimeout() time.Duration       { return c.write }
 func (c *testCfg) GetMaxInFlight() int                  { return c.maxInFlight }
 func (c *testCfg) GetShutdownTimeout() time.Duration    { return c.shutdown }
 func (c *testCfg) GetNetworkShutdownEnabled() bool      { return c.netShutdown }
+func (c *testCfg) GetCancelsEnabled() bool              { return !c.noCancels }
 func (*testCfg) GetConnectTimeout() time.Duration       { return 200 * time.Millisecond }
 
 type inboundFunc func(ctx context.Context, p wire.Packet, po PeerOps, respond func([]byte) error)
@@ -131,6 +133,48 @@ func TestCancelPropagates(t *testing.T) {
 	case <-cancelled:
 	case <-time.After(time.Second):
 		t.Fatal("handler context not cancelled by Cancel message")
+	}
+}
+
+// TestCancelsDisabled: with /cancels-enabled=false the peer never receives a
+// Cancel control packet - its handler context stays alive - while the caller
+// still gets its context error and the late response is discarded silently
+// by the tombstone (no unmatched-packet anomaly).
+func TestCancelsDisabled(t *testing.T) {
+	started := make(chan struct{})
+	handlerDone := make(chan error, 1)
+
+	ccfg := defaultTestCfg()
+	ccfg.noCancels = true
+
+	client, _ := pair(t, ccfg, defaultTestCfg(), inboundFunc(
+		func(ctx context.Context, _ wire.Packet, _ PeerOps, respond func([]byte) error) {
+			close(started)
+			select {
+			case <-ctx.Done():
+				handlerDone <- ctx.Err()
+			case <-time.After(300 * time.Millisecond):
+				handlerDone <- nil
+				_ = respond([]byte("late")) // swallowed by the caller's tombstone
+			}
+		}))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errc := make(chan error, 1)
+
+	go func() {
+		_, err := client.Invoke(ctx, 7, []byte("x"))
+		errc <- err
+	}()
+	<-started
+	cancel() // client gives up; no Cancel packet must reach the peer
+
+	if err := <-errc; !errors.Is(err, context.Canceled) {
+		t.Fatalf("Invoke err = %v", err)
+	}
+
+	if err := <-handlerDone; err != nil {
+		t.Fatalf("handler context was cancelled (%v) - a Cancel packet leaked to the peer", err)
 	}
 }
 

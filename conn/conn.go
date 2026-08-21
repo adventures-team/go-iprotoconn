@@ -67,6 +67,7 @@ type Config interface {
 	GetMaxInFlight() int
 	GetShutdownTimeout() time.Duration
 	GetNetworkShutdownEnabled() bool
+	GetCancelsEnabled() bool          // false: never emit Cancel control packets (legacy peers)
 	GetConnectTimeout() time.Duration // used by dialing layers, carried for dialing layers
 }
 
@@ -391,6 +392,13 @@ func (c *Conn) cancelAttempt(typ, seq uint32) {
 	}
 
 	if !ok {
+		return
+	}
+
+	// Legacy peers may treat an unknown control type as a protocol error and
+	// close the connection; /cancels-enabled = false suppresses the wire packet.
+	// The tombstone above still swallows the late response either way.
+	if !c.cfg.GetCancelsEnabled() {
 		return
 	}
 

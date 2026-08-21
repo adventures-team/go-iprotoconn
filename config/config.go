@@ -69,6 +69,7 @@ const (
 	DefaultConnectionWaitTimeout  = time.Second
 	DefaultShutdownTimeout        = 5 * time.Second
 	DefaultNetworkShutdownEnabled = false
+	DefaultCancelsEnabled         = true
 
 	DefaultMaxConnections          = 1024
 	DefaultRateLimit               = 10000
@@ -157,6 +158,14 @@ func (c connConfig) GetShutdownTimeout() time.Duration {
 }
 func (c connConfig) GetNetworkShutdownEnabled() bool {
 	return c.src.GetBool("/network-shutdown-enabled", DefaultNetworkShutdownEnabled)
+}
+
+// GetCancelsEnabled reports /cancels-enabled: whether abandoning a request
+// emits a Cancel (0xFF02) control packet to the peer. Disable for legacy
+// peers that treat unknown control types as a protocol error and close the
+// connection; request tracking (tombstones for late responses) is unaffected.
+func (c connConfig) GetCancelsEnabled() bool {
+	return c.src.GetBool("/cancels-enabled", DefaultCancelsEnabled)
 }
 func (c connConfig) GetConnectTimeout() time.Duration {
 	return c.src.GetDuration("/connect-timeout", DefaultConnectTimeout)

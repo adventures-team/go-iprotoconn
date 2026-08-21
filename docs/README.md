@@ -276,6 +276,7 @@ Every parameter has a default; the most frequently tuned:
 | `/master-fallback`        | true    | Replica preference falls back to masters |
 | `/eager-dial`             | false   | Maintain connections to topology servers; required for push-only clients |
 | `/strict-unmarshal`       | false   | Fail calls on non-empty unmarshal tails  |
+| `/cancels-enabled`        | true    | Emit Cancel (0xFF02) for abandoned requests; disable for legacy peers |
 | `/breaker-open-duration`  | 30s     | Circuit breaker cooldown                 |
 | `/listen` (server)        | —       | Listen address (`host:port` or socket path) |
 
@@ -472,6 +473,10 @@ all succeed and it closes, any failure reopens it.
 When a client gives up on a request (timeout or context cancellation),
 it sends a **Cancel** control message; the server cancels that
 handler's `context.Context`, so abandoned work stops server-side too.
+Legacy peers that predate this protocol revision may treat the unknown
+control type as a protocol error and close the connection — set
+`/cancels-enabled = false` for such peers to suppress the packet
+(request tracking and late-response tombstones are unaffected).
 
 ## The wire protocol
 

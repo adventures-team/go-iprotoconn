@@ -163,6 +163,7 @@ func (cnCfg) GetWriteTimeout() time.Duration       { return time.Second }
 func (cnCfg) GetMaxInFlight() int                  { return 0 }
 func (cnCfg) GetShutdownTimeout() time.Duration    { return time.Second }
 func (cnCfg) GetNetworkShutdownEnabled() bool      { return false }
+func (cnCfg) GetCancelsEnabled() bool              { return true }
 func (cnCfg) GetConnectTimeout() time.Duration     { return 200 * time.Millisecond }
 
 func quiet() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
